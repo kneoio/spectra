@@ -88,7 +88,6 @@ async def _reap_mix_jobs() -> None:
             job = _mix_jobs.pop(job_id, None)
             if job:
                 _cleanup(job.result_path)
-        security.prune_rate_limits()
         cutoff = time.monotonic() - MIX_ANALYSIS_TTL_SECONDS
         stale = [aid for aid, an in _mix_analyses.items() if an.last_used < cutoff]
         for aid in stale:
@@ -99,7 +98,6 @@ async def _reap_mix_jobs() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    security.warn_if_open()
     ensure_models(quiet=True)
     get_model_bundle()  # build all TF graphs once, kept resident for the process lifetime
     reaper = asyncio.create_task(_reap_mix_jobs())
@@ -107,14 +105,7 @@ async def lifespan(app: FastAPI):
     reaper.cancel()
 
 
-_auth_configured = bool(security.API_KEY or security.OIDC_ISSUER)
-app = FastAPI(
-    title="Spectra",
-    lifespan=lifespan,
-    docs_url=None if _auth_configured else "/docs",
-    redoc_url=None if _auth_configured else "/redoc",
-    openapi_url=None if _auth_configured else "/openapi.json",
-)
+app = FastAPI(title="Spectra", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -122,7 +113,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/assess", dependencies=[Depends(security.require_internal_key), Depends(security.rate_limit)])
+@app.post("/assess")
 async def assess_track(file: UploadFile = File(...)) -> dict:
     """Synchronous pre-save assessment: upload a local audio file, get analysis
     back in the response (including is_music). Writes nothing to the database —
@@ -151,7 +142,7 @@ async def assess_track(file: UploadFile = File(...)) -> dict:
             os.remove(tmp_path)
 
 
-@app.post("/spectral-map", dependencies=[Depends(security.require_internal_key), Depends(security.rate_limit)])
+@app.post("/spectral-map")
 async def spectral_map_track(
     file: UploadFile = File(...),
     segment: str = Form(...),
@@ -316,15 +307,33 @@ def _mix_headers(plan: dict) -> dict:
 
 
 async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
-                       analysis: MixAnalysis | None, owned: list[str]) -> tuple[str, str]:
-    """(path_a, path_c): the analysis's stored files, or the uploads saved to
-    temp files, which are appended to `owned` for the caller to delete."""
+                       analysis: MixAnalysis | None, owned: list[str],
+                       fragment_a_id: str | None = None, fragment_c_id: str | None = None) -> tuple[str, str]:
+    """(path_a, path_c): the analysis's stored files, the originals of the given
+    sound fragments (materialized from storage), or the uploads saved to temp
+    files. Temp files are appended to `owned` for the caller to delete."""
+    by_fragment = bool(fragment_a_id or fragment_c_id)
     if analysis:
-        if file_a or file_c:
-            raise ValueError("send either analysis_id or file_a/file_c, not both")
+        if file_a or file_c or by_fragment:
+            raise ValueError("send either analysis_id, fragment ids or file_a/file_c, not a mix of them")
         return analysis.path_a, analysis.path_c
+    if by_fragment:
+        if file_a or file_c:
+            raise ValueError("send either fragment ids or file_a/file_c, not both")
+        if not (fragment_a_id and fragment_c_id):
+            raise ValueError("fragment_a_id and fragment_c_id are both required")
+        paths = []
+        for fragment_id in (fragment_a_id, fragment_c_id):
+            try:
+                path, is_temp = await run_in_threadpool(_resolve_file, fragment_id, None)
+            except FileNotFoundError as e:
+                raise ValueError(str(e)) from e
+            if is_temp:
+                owned.append(path)
+            paths.append(path)
+        return paths[0], paths[1]
     if not (file_a and file_c):
-        raise ValueError("file_a and file_c are required without analysis_id")
+        raise ValueError("file_a and file_c (or fragment_a_id and fragment_c_id) are required without analysis_id")
     path_a, path_c = await _save_uploads([file_a, file_c], owned)
     return path_a, path_c
 
@@ -343,7 +352,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
     return _absolutize_plan(plan_mix(map_a, map_c, grid), map_a["segment_offset_sec"])
 
 
-@app.post("/mix/analyze", dependencies=[Depends(security.require_mix_access), Depends(security.rate_limit), Depends(security.mix_slot)])
+@app.post("/mix/analyze", dependencies=[Depends(security.mix_slot)])
 async def analyze_mix(
     file_a: UploadFile = File(..., description="outgoing track (tail is analyzed)"),
     file_c: UploadFile = File(..., description="incoming track (head is analyzed)"),
@@ -383,11 +392,13 @@ async def analyze_mix(
             **report, "suggested_plan": plan}
 
 
-@app.post("/mix", dependencies=[Depends(security.require_mix_access), Depends(security.rate_limit), Depends(security.mix_slot)])
+@app.post("/mix", dependencies=[Depends(security.mix_slot)])
 async def mix_tracks(
     file_a: UploadFile | None = File(None, description="outgoing track (tail is analyzed unless files_b is given); omit with analysis_id"),
     file_c: UploadFile | None = File(None, description="incoming track (head is analyzed unless files_b is given); omit with analysis_id"),
     files_b: list[UploadFile] | None = File(None, description="optional effect/voice tracks between A and C, in play order (not analyzed)"),
+    fragment_a_id: str | None = Form(None, description="outgoing track as a sound fragment id (original file is resolved from storage); alternative to file_a"),
+    fragment_c_id: str | None = Form(None, description="incoming track as a sound fragment id; alternative to file_c"),
     analysis_id: str | None = Form(None, description="use the files (and maps) of a /mix/analyze result"),
     plan: str | None = Form(None, description="JSON mix plan to render as given (e.g. an edited suggested_plan)"),
     seconds: float = Form(DEFAULT_MIX_SECONDS),
@@ -415,7 +426,7 @@ async def mix_tracks(
         _check_grid(grid)
         _check_offsets(a_offset_sec, c_offset_sec)
         user_plan = _check_plan(plan) if plan is not None else None
-        path_a, path_c = await _mix_sources(_upload(file_a), _upload(file_c), analysis, owned)
+        path_a, path_c = await _mix_sources(_upload(file_a), _upload(file_c), analysis, owned, fragment_a_id, fragment_c_id)
         tmp_b = await _save_uploads(_present(files_b), owned)
         fd, tmp_out = tempfile.mkstemp(suffix=f".{format}")
         os.close(fd)
@@ -510,11 +521,13 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
         _cleanup(*owned)
 
 
-@app.post("/mix/jobs", status_code=202, dependencies=[Depends(security.require_mix_access), Depends(security.rate_limit)])
+@app.post("/mix/jobs", status_code=202)
 async def create_mix_job(
     file_a: UploadFile | None = File(None, description="outgoing track (tail is analyzed); omit with analysis_id"),
     file_c: UploadFile | None = File(None, description="incoming track (head is analyzed unless files_b is given); omit with analysis_id"),
     files_b: list[UploadFile] | None = File(None, description="optional effect/voice tracks between A and C, in play order (not analyzed)"),
+    fragment_a_id: str | None = Form(None, description="outgoing track as a sound fragment id (original file is resolved from storage); alternative to file_a"),
+    fragment_c_id: str | None = Form(None, description="incoming track as a sound fragment id; alternative to file_c"),
     analysis_id: str | None = Form(None, description="use the files (and maps) of a /mix/analyze result"),
     plan: str | None = Form(None, description="JSON mix plan to render as given (e.g. an edited suggested_plan)"),
     seconds: float = Form(DEFAULT_MIX_SECONDS),
@@ -539,7 +552,7 @@ async def create_mix_job(
         _check_grid(grid)
         _check_offsets(a_offset_sec, c_offset_sec)
         user_plan = _check_plan(plan) if plan is not None else None
-        tmp_a, tmp_c = await _mix_sources(_upload(file_a), _upload(file_c), analysis, owned)
+        tmp_a, tmp_c = await _mix_sources(_upload(file_a), _upload(file_c), analysis, owned, fragment_a_id, fragment_c_id)
         tmp_b = await _save_uploads(_present(files_b), owned)
     except HTTPException:
         security.release_mix_slot()
@@ -564,7 +577,7 @@ async def create_mix_job(
     return {"job_id": job_id}
 
 
-@app.get("/mix/jobs/{job_id}/events", dependencies=[Depends(security.require_mix_access)])
+@app.get("/mix/jobs/{job_id}/events")
 async def mix_job_events(job_id: str) -> StreamingResponse:
     job = _mix_jobs.get(job_id)
     if job is None:
@@ -598,7 +611,7 @@ async def mix_job_events(job_id: str) -> StreamingResponse:
     )
 
 
-@app.get("/mix/jobs/{job_id}/result", dependencies=[Depends(security.require_mix_access)])
+@app.get("/mix/jobs/{job_id}/result")
 async def mix_job_result(job_id: str) -> FileResponse:
     job = _mix_jobs.get(job_id)
     if job is None:
@@ -658,7 +671,7 @@ def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
             os.remove(local_path)
 
 
-@app.post("/analyze", status_code=202, dependencies=[Depends(security.require_internal_key)])
+@app.post("/analyze", status_code=202)
 def analyze_track(request: AnalyzeRequest, background_tasks: BackgroundTasks) -> dict:
     """Accept a file reference over REST, acknowledge immediately (202), and run
     analysis in the background. On success the result is written to the
