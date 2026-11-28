@@ -14,7 +14,7 @@ import sys
 import numpy as np
 import pyrubberband as pyrb
 import soundfile as sf
-from scipy import signal
+from scipy import ndimage, signal
 
 FFMPEG_PATH = os.environ.get("FFMPEG_PATH", "ffmpeg")
 RENDER_SR = 44100
@@ -25,8 +25,11 @@ HIGH_CUTOFF_HZ = 2000.0
 RECON_ERROR_DB_MAX = -60.0
 MUTE_DB = -60.0
 PEAK_TARGET_DBFS = -0.3
+LIMITER_WINDOW_SEC = 0.02
 RATE_EPSILON = 1e-3
 RAMP_SUBSEGMENTS = 8
+JOIN_SEC = 0.02
+ORIGINAL_TAIL_SEC = 0.25
 BANDS = ("low", "mid", "high")
 
 
@@ -180,16 +183,24 @@ def _warp_resample(c_audio: np.ndarray, sr: int, segments: list[tuple[float, flo
 
 
 def _warp_keylock(c_audio: np.ndarray, sr: int, segments: list[tuple[float, float, float]]) -> np.ndarray:
-    chunks = []
+    """Pieces are stretched on their own, so their waveforms do not meet: each one
+    starts JOIN_SEC early and is cross-faded into the end of the one before. The
+    fade ends at the boundary, so a piece at rate 1.0 is the original from there on."""
+    out = np.zeros((0, c_audio.shape[1]))
     for c0, c1, rate in segments:
+        target_n = max(int(round((c1 - c0) / rate * sr)), 1)
         s0, s1 = int(round(c0 * sr)), min(int(round(c1 * sr)), len(c_audio))
         if s1 <= s0:
             continue
-        seg = c_audio[s0:s1]
-        target_n = max(int(round((c1 - c0) / rate * sr)), 1)
+        join = min(int(JOIN_SEC * sr), len(out), int(s0 / rate))
+        seg = c_audio[s0 - int(round(join * rate)):s1]
         stretched = seg if abs(rate - 1.0) < RATE_EPSILON else pyrb.time_stretch(seg, sr, rate)
-        chunks.append(_fit_length(stretched, target_n))
-    return np.concatenate(chunks, axis=0) if chunks else np.zeros((0, c_audio.shape[1]))
+        piece = _fit_length(stretched, join + (s1 - s0 if stretched is seg else target_n))
+        if join:
+            fade = np.linspace(0.0, 1.0, join)[:, None]
+            out[-join:] = out[-join:] * (1 - fade) + piece[:join] * fade
+        out = np.concatenate([out, piece[join:]], axis=0)
+    return out
 
 
 def build_c_output(c_audio: np.ndarray, sr: int, plan: dict, keylock: bool) -> np.ndarray:
@@ -208,8 +219,11 @@ def build_c_output(c_audio: np.ndarray, sr: int, plan: dict, keylock: bool) -> n
     return warp(c_from_start, sr, segments)
 
 
-def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True) -> np.ndarray:
-    """The mixed A->C audio (stereo, RENDER_SR), before peak normalization."""
+def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
+              c_gain_release_sec: float | None = None) -> np.ndarray:
+    """The mixed A->C audio (stereo, RENDER_SR), before peak normalization.
+    With c_gain_release_sec C's gain_db returns to 0 dB over that time from C's
+    entry, for a clip after which a player continues the original C file."""
     if keylock:
         check_rubberband()
 
@@ -221,8 +235,10 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True) -> np.
 
     c_audio = load_audio(path_c, sr)
     c_out = build_c_output(c_audio, sr, plan, keylock)
-    c_gain = 10 ** (float(plan["c"].get("gain_db", 0.0)) / 20)
-    c_mixed = _shaped(c_out, automation, "c_db", sr, t0=0.0) * c_gain
+    gain_db = np.full(len(c_out), float(plan["c"].get("gain_db", 0.0)))
+    if c_gain_release_sec:
+        gain_db *= np.clip(1 - np.arange(len(c_out)) / (c_gain_release_sec * sr), 0.0, 1.0)
+    c_mixed = _shaped(c_out, automation, "c_db", sr, t0=0.0) * (10 ** (gain_db / 20))[:, None]
 
     c_start_sample = int(round(plan["a"]["mix_start_sec"] * sr))
     total_len = max(len(a_mixed), c_start_sample + len(c_mixed))
@@ -230,6 +246,18 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True) -> np.
     mix[:len(a_mixed)] += a_mixed
     mix[c_start_sample:c_start_sample + len(c_mixed)] += c_mixed
     return mix
+
+
+def limit_peaks(mix: np.ndarray, sr: int = RENDER_SR) -> np.ndarray:
+    """Look-ahead limiter to PEAK_TARGET_DBFS: turns down only around the peaks,
+    so a clip keeps the level of the songs it is stitched between."""
+    if not mix.size:
+        return mix
+    target = 10 ** (PEAK_TARGET_DBFS / 20)
+    need = np.minimum(1.0, target / np.maximum(np.max(np.abs(mix), axis=1), 1e-12))
+    size = 2 * int(LIMITER_WINDOW_SEC * sr) + 1
+    gain = ndimage.uniform_filter1d(ndimage.minimum_filter1d(need, size, mode="nearest"), size, mode="nearest")
+    return mix * np.minimum(gain, need)[:, None]
 
 
 def write_audio(mix: np.ndarray, out_path: str, fmt: str = "wav", sr: int = RENDER_SR) -> None:
@@ -262,6 +290,10 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
     if warped_sec < overlap_sec:
         c_resume_sec += overlap_sec - warped_sec
         warped_sec = overlap_sec
+    if any(abs(p["rate"] - 1.0) >= RATE_EPSILON for p in pts):
+        # End on C's own samples, so the player can line the clip up with the file.
+        warped_sec += ORIGINAL_TAIL_SEC
+        c_resume_sec += ORIGINAL_TAIL_SEC
     return {
         "a_start_sec": round(start_sec, 3),
         "duration_sec": round(int(round(warped_sec * sr)) / sr, 3),
@@ -271,11 +303,12 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
 
 def render(plan: dict, path_a: str, path_c: str, out_path: str, keylock: bool = True, fmt: str = "wav",
            transition_only: bool = False) -> None:
-    mix = mix_audio(plan, path_a, path_c, keylock)
-    if transition_only:
-        bounds = transition_bounds(plan)
+    bounds = transition_bounds(plan) if transition_only else None
+    mix = mix_audio(plan, path_a, path_c, keylock,
+                    c_gain_release_sec=bounds["duration_sec"] if bounds else None)
+    if bounds:
         start = int(round(bounds["a_start_sec"] * RENDER_SR))
-        mix = mix[start:start + int(round(bounds["duration_sec"] * RENDER_SR))]
+        mix = limit_peaks(mix[start:start + int(round(bounds["duration_sec"] * RENDER_SR))])
     write_audio(mix, out_path, fmt)
 
 
