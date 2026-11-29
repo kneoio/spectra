@@ -11,6 +11,8 @@ C_ENTRY_BEATS = 8
 BEATS_PER_BAR = 4
 MAX_TEMPO_SHIFT = 0.08
 RATE_RETURN_BEATS = 32
+# Audio of C left after its tempo curve: a transition clip ends on C's own samples.
+C_END_MARGIN_SEC = 0.5
 MIN_GRID_STRENGTH = 0.3
 GRID_SOURCES = ("beats", "kicks")
 SILENCE_DB = 30.0
@@ -31,6 +33,7 @@ class Track:
         self.beats = np.asarray(m["beats"], dtype=float)
         self.low_onsets = np.asarray(m.get("low_onsets", []), dtype=float)
         self.bpm = float(m["bpm"])
+        self.duration = float(m.get("file_duration_sec", self.times[-1]))
         self.key = m["key"]
         self.scale = m["scale"]
 
@@ -181,14 +184,16 @@ def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat:
 
 def _tempo(c: Track, c_in: float, rate: float, length: float) -> list[dict]:
     """C playback rate on C's own timeline: held during the overlap, then ramped
-    linearly back to 1.0 over RATE_RETURN_BEATS of C."""
+    linearly back to 1.0 over RATE_RETURN_BEATS of C, or less if C's audio ends
+    sooner (C may be only an excerpt of the song)."""
     c_out = c_in + length * rate
     frames = [
         {"c_time": round(c_in, 3), "rate": round(rate, 4)},
         {"c_time": round(c_out, 3), "rate": round(rate, 4)},
     ]
     if rate != 1.0:
-        frames.append({"c_time": round(c_out + RATE_RETURN_BEATS * 60 / c.bpm, 3), "rate": 1.0})
+        back = min(c_out + RATE_RETURN_BEATS * 60 / c.bpm, c.duration - C_END_MARGIN_SEC)
+        frames.append({"c_time": round(max(back, c_out), 3), "rate": 1.0})
     return frames
 
 
@@ -211,7 +216,8 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats") -> dict:
     for n_beats in OVERLAP_BEATS:
         length = n_beats * beat
         for c_in in c_entries:
-            if c_in + length * rate > c.times[-1]:
+            c_out = c_in + length * rate
+            if c_out > c.times[-1] or (rate != 1.0 and c_out > c.duration - C_END_MARGIN_SEC):
                 continue
             for a_in in a_beats:
                 if a_in + length > a_end + a.hop:

@@ -279,6 +279,7 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
     return {
         "segment": segment,
         "segment_offset_sec": round(segment_offset_sec, 4),
+        "file_duration_sec": round(len(audio) / sr, 4),
         "hop_sec": round(hop_sec, 6),
         "times": [round(t, 4) for t in times],
         "bands": [{"name": name} for name in BAND_RANGES],
