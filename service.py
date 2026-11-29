@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
-from mixer import GRID_SOURCES, plan_mix
+from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -33,6 +33,7 @@ DEFAULT_MIX_GRID = "beats"
 SSE_KEEPALIVE_SECONDS = 15
 MIX_ANALYSIS_TTL_SECONDS = 1800
 MAX_PLAN_RATE_SHIFT = 0.5
+MIN_MOOD_SCORE = 0.5
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -306,6 +307,27 @@ def _mix_headers(plan: dict) -> dict:
     return headers
 
 
+def _song_info(path: str) -> dict | None:
+    """What a player shows about a song, from the piece of it that was sent for
+    mixing; None if it cannot be analyzed (that must not fail the mix)."""
+    try:
+        result = analyze(path)
+        genre = result["top_genres"][0]["genre"].split("---")
+        mood, score = max(result["moods"].items(), key=lambda m: m[1])
+        return {
+            "bpm": result["bpm"],
+            "key": result["key"],
+            "scale": result["scale"],
+            "camelot": camelot(result["key"], result["scale"]),
+            "genre": genre[0],
+            "style": genre[-1],
+            "mood": mood if score >= MIN_MOOD_SCORE else None,
+        }
+    except Exception:
+        logger.exception("Song info failed")
+        return None
+
+
 async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
                        analysis: MixAnalysis | None, owned: list[str],
                        fragment_a_id: str | None = None, fragment_c_id: str | None = None) -> tuple[str, str]:
@@ -410,6 +432,7 @@ async def mix_tracks(
     transition_only: bool = Form(False, description="return only the transition clip (plan.transition: a_start_sec, duration_sec, c_resume_sec) instead of the whole A->C mix; ignored with files_b"),
     a_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_a excerpt starts; plan.transition times are reported in full-song positions"),
     c_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_c excerpt starts"),
+    analyze_songs: str = Form("", description="which songs to describe in the X-Mix-Analysis header (bpm, key, genre, mood): any of a and c, e.g. ac"),
 ) -> FileResponse:
     """Without files_b: analyze A's tail and C's head, plan a beat-aligned
     crossfade (mixer.plan_mix) and render it. With files_b: A and the B tracks
@@ -439,11 +462,16 @@ async def mix_tracks(
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
             await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only)
 
+        headers = _mix_headers(mix_plan)
+        songs = {s: p for s, p in (("a", path_a), ("c", path_c)) if s in analyze_songs}
+        if songs:
+            headers["X-Mix-Analysis"] = json.dumps({s: await run_in_threadpool(_song_info, p) for s, p in songs.items()})
+
         return FileResponse(
             tmp_out,
             media_type=MEDIA_TYPES[format],
             filename=f"mix.{format}",
-            headers=_mix_headers(mix_plan),
+            headers=headers,
             background=BackgroundTask(_cleanup, *owned, tmp_out),
         )
     except HTTPException:
