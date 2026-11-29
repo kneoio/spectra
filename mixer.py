@@ -4,6 +4,8 @@ per-band-group crossfade automation placed where the two maps clash least."""
 
 import numpy as np
 
+from strategies import BASS_LOOP_BEATS, Strategy, find_groove, pad_at_end, pad_at_start
+
 SCORE_BANDS = ("sub", "bass")
 BAND_GROUPS = {"low": ("sub", "bass"), "mid": ("low_mid", "mid"), "high": ("high_mid", "presence", "air")}
 OVERLAP_BEATS = (8, 16, 32, 64)
@@ -21,6 +23,21 @@ MAX_GAIN_DB = 6.0
 MUTE_DB = -60.0
 CUT_WEIGHT = 0.3
 ALTERNATIVES = 3
+
+# Holds: the outgoing song is kept going (groove loop or stretched pad) under C.
+HOLD_LEAD_BEATS = 8
+HOLD_BEATS = 16
+KICK_LOOP_BEATS = 4
+HOLD_PRE_SEC = 0.02
+SWAP_GROOVE_BEATS = 8
+PAD_OVERLAP_SEC = 16.0
+PAD_MIN_OVERLAP_SEC = 12.0
+PAD_CLASH_OVERLAP_SEC = 10.0
+PAD_MAX_STRETCH = 2.0
+PAD_LEAD_SEC = 1.0  # original pad before the stretched part, so the clip starts on A's own samples
+PAD_END_MARGIN_SEC = 0.5
+# A straight grid is trusted this many beats past the groove it was fitted on.
+GROOVE_TRUST_BEATS = 16
 
 
 class Track:
@@ -197,6 +214,169 @@ def _tempo(c: Track, c_in: float, rate: float, length: float) -> list[dict]:
     return frames
 
 
+def _fade_frames(start: float, end: float, length: float, side: str) -> list[tuple[float, float]]:
+    """(t, dB) of one side's equal-power fade between start and end."""
+    curve = np.cos if side == "a" else np.sin
+    frames = [(start + (end - start) * f, 20 * np.log10(max(curve(f * np.pi / 2), 1e-6)))
+              for f in np.linspace(0, 1, 9)]
+    frames = [(0.0, frames[0][1])] + frames + [(length, frames[-1][1])]
+    return [p for i, p in enumerate(frames) if i == 0 or p[0] > frames[i - 1][0] + 1e-6]
+
+
+def _two_fades(kf, a_fade: tuple[float, float], c_fade: tuple[float, float], length: float) -> list[dict]:
+    a_pts, c_pts = _fade_frames(*a_fade, length, "a"), _fade_frames(*c_fade, length, "c")
+    times = sorted({round(t, 4) for t, _ in a_pts + c_pts})
+    a_db = np.interp(times, *zip(*a_pts))
+    c_db = np.interp(times, *zip(*c_pts))
+    return [kf(t, ad, cd) for t, ad, cd in zip(times, a_db, c_db)]
+
+
+def _gain_db(a: Track, c: Track, a_in: float, c_out: float) -> float:
+    diff = a.mean_rms_db(a_in - CONTEXT_SEC, a_in) - c.mean_rms_db(c_out, c_out + CONTEXT_SEC)
+    return float(np.clip(diff, -MAX_GAIN_DB, MAX_GAIN_DB))
+
+
+def _hold_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float, rate: float, matched: bool,
+               length: float, beats: int, hold: dict, automation: dict,
+               grid_a: dict, grid_c: dict) -> dict:
+    cam_a, cam_c = camelot(a.key, a.scale), camelot(c.key, c.scale)
+    return {
+        "strategy": strategy.value,
+        "strategy_name": strategy.label,
+        "a": {
+            "mix_start_sec": round(a_in, 3),
+            "stop_sec": round(a_in + length, 3),
+            "bpm": a.bpm,
+            "key": f"{a.key} {a.scale}",
+            "camelot": cam_a,
+            "grid": grid_a,
+            "hold": hold,
+        },
+        "c": {
+            "start_from_sec": round(c_in, 3),
+            "playback_rate": round(rate, 4),
+            "gain_db": round(_gain_db(a, c, a_in, c_in + length * rate), 1) + 0.0,
+            "bpm": c.bpm,
+            "key": f"{c.key} {c.scale}",
+            "camelot": cam_c,
+            "grid": grid_c,
+        },
+        "overlap_beats": beats,
+        "overlap_sec": round(length, 3),
+        "tempo_matched": matched,
+        "key_compatible": keys_compatible(cam_a, cam_c),
+        "score": None,
+        "tempo": _tempo(c, c_in, rate, length),
+        "automation": automation,
+        "alternatives": [],
+    }
+
+
+def _pad_plan(a: Track, c: Track) -> dict | None:
+    """A ends on a pad: let it ring, stretched if it is short, while C comes in
+    slowly; if C starts on a pad too, the two pads are blended."""
+    pad_a = pad_at_end(a)
+    if pad_a is None:
+        return None
+    pad_c = pad_at_start(c)
+    strategy = Strategy.PAD_BLEND if pad_c else Strategy.PAD_HOLD
+    limit = PAD_OVERLAP_SEC if pad_c else PAD_MIN_OVERLAP_SEC
+    if pad_c:
+        limit = min(limit, pad_c[1] - pad_c[0])
+    if not keys_compatible(camelot(a.key, a.scale), camelot(c.key, c.scale)):
+        limit = min(limit, PAD_CLASH_OVERLAP_SEC)
+
+    pad_end = min(pad_a[1], float(a.times[-1])) - PAD_END_MARGIN_SEC
+    have = pad_end - pad_a[0]
+    length = min(limit, have * PAD_MAX_STRETCH)
+    source = min(have, length)
+    a_in = pad_end - source
+    c_in = max(0.0, pad_c[0] if pad_c else _content_bounds(c)[0])
+    if c_in + length > c.times[-1]:
+        return None
+
+    kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, 1.0)
+    # A carries on at full level first, C has the last part for itself.
+    bands = {
+        "low": _two_fades(kf, (length * 0.35, length * 0.75), (length * 0.35, length * 0.75), length),
+        "mid": _two_fades(kf, (length * 0.25, length), (0, length * 0.8), length),
+        "high": _two_fades(kf, (length * 0.15, length * 0.9), (0, length * 0.7), length),
+    }
+    hold = {"kind": "pad", "from_sec": round(a_in + PAD_LEAD_SEC, 3), "to_sec": round(pad_end, 3),
+            "duration_sec": round(length - PAD_LEAD_SEC, 3)}
+    none = {"source": "none", "strength": 0.0}
+    return _hold_plan(strategy, a, c, a_in, c_in, 1.0, False, length,
+                      int(round(length * a.bpm / 60)), hold, bands, none, none)
+
+
+def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict) -> dict | None:
+    """The beats fit: after A's groove ends only its kick (or bassline) is kept
+    going as a loop, C comes in above it, and then C's low end takes over."""
+    ga, gc = find_groove(a, True, attack_a), find_groove(c, False, attack_c)
+    if ga is None or gc is None or ga.kind is None or gc.kind is None:
+        return None
+    rate, matched = tempo_rate(ga.bpm, gc.bpm)
+    if not matched or abs(rate - ga.bpm / gc.bpm) > 1e-9:
+        return None
+    loop_beats = KICK_LOOP_BEATS if ga.kind == "kick" else BASS_LOOP_BEATS
+    if ga.beats < max(loop_beats, HOLD_LEAD_BEATS) + 1:
+        return None
+
+    beat = ga.period
+    beats = HOLD_LEAD_BEATS + HOLD_BEATS
+    length = beats * beat
+    hold_at = ga.at(ga.beats - 1)
+    a_in = hold_at - HOLD_LEAD_BEATS * beat
+    if a_in < a.times[0] + CONTEXT_SEC:
+        return None
+
+    # C's groove has to be running by the time its low end comes in.
+    c_start = _content_bounds(c)[0]
+    first = int(np.ceil((max(c_start, 0.0) - c.hop - gc.start) / gc.period))
+    swap_beat = beats - BEATS_PER_BAR
+    k = max(first, -swap_beat)
+    if k + swap_beat < 0:
+        return None
+    c_in = gc.at(k)
+    while c_in < 0:
+        k += 1
+        c_in = gc.at(k)
+    if k + swap_beat + SWAP_GROOVE_BEATS > gc.beats + GROOVE_TRUST_BEATS:
+        return None
+    c_out = c_in + length * rate
+    if c_out > c.times[-1] or c_out > c.duration - C_END_MARGIN_SEC:
+        return None
+
+    kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, rate)
+    swap, ramp = swap_beat * beat, beat / 8
+    lead = HOLD_LEAD_BEATS * beat
+    bands = {
+        "low": [kf(0, 0, MUTE_DB), kf(swap - ramp, 0, MUTE_DB), kf(swap + ramp, MUTE_DB, 0), kf(length, MUTE_DB, 0)],
+        "mid": _two_fades(kf, (0, lead), (lead * 0.25, lead * 1.5), length),
+        "high": _two_fades(kf, (0, lead), (0, lead * 1.25), length),
+    }
+    hold = {
+        "kind": ga.kind,
+        "from_sec": round(hold_at - HOLD_PRE_SEC, 4),
+        "to_sec": round(hold_at - HOLD_PRE_SEC, 4),
+        "loop_start_sec": round(hold_at - loop_beats * beat - HOLD_PRE_SEC, 4),
+        "loop_beats": loop_beats,
+        "beat_sec": round(beat, 6),
+        "duration_sec": round(length - lead + HOLD_PRE_SEC, 4),
+    }
+    strategy = Strategy.KICK_HOLD if ga.kind == "kick" else Strategy.BASS_HOLD
+    info = lambda g: {"source": "groove", "residual_ms": round(g.residual * 1000, 1)}
+    return _hold_plan(strategy, a, c, a_in, c_in, rate, matched, length, beats, hold, bands,
+                      info(ga), info(gc))
+
+
+def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str = "beats") -> dict:
+    """The plan for a transition clip: a special strategy where the songs allow
+    one, else plan_mix. A held A plays past its own audio (see a.hold)."""
+    a, c = Track(map_a), Track(map_c)
+    return _pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c) or plan_mix(map_a, map_c, grid)
+
+
 def plan_mix(map_a: dict, map_c: dict, grid: str = "beats") -> dict:
     if grid not in GRID_SOURCES:
         raise ValueError(f"grid must be one of {GRID_SOURCES}, got {grid!r}")
@@ -232,7 +412,10 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats") -> dict:
     length = n_beats * beat
     cam_a, cam_c = camelot(a.key, a.scale), camelot(c.key, c.scale)
 
+    strategy = Strategy.BEAT_MATCH if tempo_matched else Strategy.CROSSFADE
     return {
+        "strategy": strategy.value,
+        "strategy_name": strategy.label,
         "a": {
             "mix_start_sec": round(a_in, 3),
             "stop_sec": round(a_in + length, 3),

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
-from mixer import GRID_SOURCES, camelot, plan_mix
+from mixer import GRID_SOURCES, camelot, plan_mix, plan_transition
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from analysis import analyze, get_model_bundle, is_music, spectral_map, vocal_segments
+from analysis import analyze, get_model_bundle, is_music, low_attack, spectral_map, vocal_segments
 from transition import transition_report
 from db import get_original_file_key, save_analysis
 from models_setup import ensure_models
@@ -243,6 +243,10 @@ def _absolutize_plan(plan: dict, a_offset_sec: float) -> dict:
             keyframe["a_time"] = round(keyframe["a_time"] + a_offset_sec, 3)
     for alt in plan["alternatives"]:
         alt["a_mix_start_sec"] = round(alt["a_mix_start_sec"] + a_offset_sec, 3)
+    hold = plan["a"].get("hold")
+    for key in ("from_sec", "to_sec", "loop_start_sec"):
+        if hold and key in hold:
+            hold[key] = round(hold[key] + a_offset_sec, 4)
     return plan
 
 
@@ -255,6 +259,7 @@ def _check_plan(plan_json: str) -> dict:
         a_start, a_stop = float(plan["a"]["mix_start_sec"]), float(plan["a"]["stop_sec"])
         c_start = float(plan["c"]["start_from_sec"])
         float(plan["c"].get("gain_db", 0.0))
+        plan["a"].pop("hold", None)  # only the planner may make A play past its own audio
         tempo = plan["tempo"]
         automation = plan["automation"]
     except (ValueError, TypeError, KeyError) as e:
@@ -290,6 +295,9 @@ def _transition_info(plan: dict, a_offset_sec: float, c_offset_sec: float) -> di
     """The plan's transition clip bounds in positions of the full songs when A and C
     are excerpts starting at a_offset_sec / c_offset_sec of them."""
     info = transition_bounds(plan)
+    if "strategy" in plan:
+        info["strategy"] = plan["strategy"]
+        info["strategy_name"] = plan["strategy_name"]
     info["a_start_sec"] = round(info["a_start_sec"] + a_offset_sec, 3)
     info["c_resume_sec"] = round(info["c_resume_sec"] + c_offset_sec, 3)
     return info
@@ -361,9 +369,10 @@ async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
 
 
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None,
-              seconds: float, grid: str) -> dict:
-    """The plan to render: the user's plan as given, else plan_mix on the
-    analysis's maps, else plan_mix on fresh maps of the two files."""
+              seconds: float, grid: str, transition_only: bool = False) -> dict:
+    """The plan to render: the user's plan as given, else a fresh one on the
+    analysis's maps or on new maps of the two files. Only transition clips may
+    use the special strategies of plan_transition."""
     if plan is not None:
         return plan
     if analysis:
@@ -371,7 +380,13 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
     else:
         map_a = spectral_map(path_a, "tail", seconds)
         map_c = spectral_map(path_c, "head", seconds)
-    return _absolutize_plan(plan_mix(map_a, map_c, grid), map_a["segment_offset_sec"])
+    if transition_only:
+        tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
+        attack_a, attack_c = low_attack(path_a, "tail", tail_sec), low_attack(path_c, "head", seconds)
+        plan = plan_transition(map_a, map_c, attack_a, attack_c, grid)
+    else:
+        plan = plan_mix(map_a, map_c, grid)
+    return _absolutize_plan(plan, map_a["segment_offset_sec"])
 
 
 @app.post("/mix/analyze", dependencies=[Depends(security.mix_slot)])
@@ -457,7 +472,7 @@ async def mix_tracks(
         if tmp_b:
             mix_plan = await run_in_threadpool(render_chain, path_a, tmp_b, path_c, tmp_out, head_sec, tail_sec, None, format)
         else:
-            mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid)
+            mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid, transition_only)
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
             await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only)

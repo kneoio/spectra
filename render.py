@@ -31,6 +31,12 @@ RAMP_SUBSEGMENTS = 8
 JOIN_SEC = 0.02
 ORIGINAL_TAIL_SEC = 0.25
 BANDS = ("low", "mid", "high")
+HOLD_JOIN_SEC = 0.01
+PAD_JOIN_SEC = 0.15
+KICK_CUTOFF_HZ = 150.0
+KICK_PRE_SEC = 0.02
+KICK_HOLD_SEC = 0.22
+KICK_RELEASE_SEC = 0.06
 
 
 def check_rubberband() -> None:
@@ -219,6 +225,63 @@ def build_c_output(c_audio: np.ndarray, sr: int, plan: dict, keylock: bool) -> n
     return warp(c_from_start, sr, segments)
 
 
+def _kick_gate(n: int, sr: int, beat: float) -> np.ndarray:
+    """Open around each beat, closed between: leaves the kick, drops the bass."""
+    since = np.mod(np.arange(n) / sr, beat)
+    length = min(KICK_PRE_SEC + KICK_HOLD_SEC, beat * 0.6)
+    attack = np.clip(since / (KICK_PRE_SEC / 2), 0.0, 1.0)
+    release = np.clip((length + KICK_RELEASE_SEC - since) / KICK_RELEASE_SEC, 0.0, 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * np.minimum(attack, release))
+
+
+def _groove_loop(a_audio: np.ndarray, sr: int, hold: dict) -> np.ndarray:
+    """A's kick (gated) or bassline from its last bars, repeated on the beat."""
+    beat, beats = hold["beat_sec"], hold["loop_beats"]
+    start = int(round(hold["loop_start_sec"] * sr))
+    bar = beats * beat * sr
+    need = int(round(hold["duration_sec"] * sr))
+    join = int(HOLD_JOIN_SEC * sr)
+    cutoff = KICK_CUTOFF_HZ if hold["kind"] == "kick" else LOW_CUTOFF_HZ
+    n = int(np.ceil(bar)) + join
+    pad = sr // 2
+    low = _lr_lowpass(a_audio[max(0, start - pad):start + n + pad], cutoff, sr)[min(start, pad):]
+    piece = _pad_or_trim(low, n)
+    if hold["kind"] == "kick":
+        piece = piece * _kick_gate(n, sr, beat)[:, None]
+    fade = np.linspace(0.0, 1.0, join)[:, None]
+    out = np.zeros((need + n, 2))
+    for i in range(int(np.ceil(need / bar))):
+        at = int(round(i * bar))
+        chunk = piece.copy()
+        chunk[-join:] *= 1 - fade
+        if i:
+            chunk[:join] *= fade
+        out[at:at + n] += chunk
+    return out[:need]
+
+
+def build_a_output(a_audio: np.ndarray, sr: int, plan: dict) -> np.ndarray:
+    """A's audio, with the part after a.hold's from_sec replaced by the held sound
+    (its groove looped, or its pad stretched) up to a.stop_sec."""
+    hold = plan["a"].get("hold")
+    if hold:
+        start = int(round(hold["from_sec"] * sr))
+        need = int(round(hold["duration_sec"] * sr))
+        if hold["kind"] == "pad":
+            source = a_audio[start:int(round(hold["to_sec"] * sr))]
+            rate = len(source) / need
+            held = source if abs(rate - 1.0) < RATE_EPSILON else pyrb.time_stretch(source, sr, rate)
+            held = _fit_length(held, need)
+        else:
+            held = _groove_loop(a_audio, sr, hold)
+        join = min(int((PAD_JOIN_SEC if hold["kind"] == "pad" else HOLD_JOIN_SEC) * sr), need, len(a_audio) - start)
+        fade = np.linspace(0.0, 1.0, join)[:, None]
+        held = held.copy()
+        held[:join] = a_audio[start:start + join] * (1 - fade) + held[:join] * fade
+        a_audio = np.concatenate([a_audio[:start], held])
+    return _pad_or_trim(a_audio, int(round(plan["a"]["stop_sec"] * sr)))
+
+
 def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
               c_gain_release_sec: float | None = None) -> np.ndarray:
     """The mixed A->C audio (stereo, RENDER_SR), before peak normalization.
@@ -230,7 +293,7 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     sr = RENDER_SR
     automation = plan["automation"]
 
-    a_audio = _pad_or_trim(load_audio(path_a, sr), int(round(plan["a"]["stop_sec"] * sr)))
+    a_audio = build_a_output(load_audio(path_a, sr), sr, plan)
     a_mixed = _shaped(a_audio, automation, "a_db", sr, t0=-plan["a"]["mix_start_sec"], left=0.0)
 
     c_audio = load_audio(path_c, sr)
