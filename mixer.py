@@ -15,6 +15,9 @@ OVERLAP_BEATS = (8, 16, 32, 64)
 C_ENTRY_BEATS = 8
 BEATS_PER_BAR = 4
 MAX_TEMPO_SHIFT = 0.08
+# In a transition C must not be heard slowing down after the mix, so it may be
+# sped up to match A only this little; slowed down to match, it speeds up after.
+MAX_TRANSITION_SPEEDUP = 0.02
 RATE_RETURN_BEATS = 32
 # Audio of C left after its tempo curve: a transition clip ends on C's own samples.
 C_END_MARGIN_SEC = 0.5
@@ -96,11 +99,11 @@ class Track:
         return self.power[rows][:, self.index(t)].sum(axis=0)
 
 
-def tempo_rate(bpm_a: float, bpm_c: float) -> tuple[float, bool]:
+def tempo_rate(bpm_a: float, bpm_c: float, max_speedup: float = MAX_TEMPO_SHIFT) -> tuple[float, bool]:
     if bpm_a <= 0 or bpm_c <= 0:
         return 1.0, False
     rate = min((bpm_a / bpm_c * f for f in (0.5, 1.0, 2.0)), key=lambda r: abs(r - 1))
-    if abs(rate - 1) > MAX_TEMPO_SHIFT:
+    if abs(rate - 1) > MAX_TEMPO_SHIFT or rate - 1 > max_speedup:
         return 1.0, False
     return rate, True
 
@@ -376,7 +379,7 @@ def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats:
     ga, gc = find_groove(a, True, attack_a), find_groove(c, False, attack_c)
     if ga is None or gc is None or ga.kind is None or gc.kind is None:
         return None
-    rate, matched = tempo_rate(ga.bpm, gc.bpm)
+    rate, matched = tempo_rate(ga.bpm, gc.bpm, MAX_TRANSITION_SPEEDUP)
     if not matched or abs(rate - ga.bpm / gc.bpm) > 1e-9:
         return None
     loop_beats = KICK_LOOP_BEATS if ga.kind == "kick" else BASS_LOOP_BEATS
@@ -534,7 +537,7 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     if plan:
         return plan
     try:
-        plan = plan_mix(map_a, map_c, grid)
+        plan = plan_mix(map_a, map_c, grid, MAX_TRANSITION_SPEEDUP)
     except ValueError:
         plan = None
     if plan and plan["tempo_matched"] and plan["score"]["total"] < BAD_SCORE:
@@ -545,11 +548,11 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     raise ValueError("segments too short for any beat-aligned overlap")
 
 
-def plan_mix(map_a: dict, map_c: dict, grid: str = "beats") -> dict:
+def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float = MAX_TEMPO_SHIFT) -> dict:
     if grid not in GRID_SOURCES:
         raise ValueError(f"grid must be one of {GRID_SOURCES}, got {grid!r}")
     a, c = Track(map_a), Track(map_c)
-    rate, tempo_matched = tempo_rate(a.bpm, c.bpm)
+    rate, tempo_matched = tempo_rate(a.bpm, c.bpm, max_speedup)
     beat = 60 / a.bpm
     _, a_end = _content_bounds(a)
     c_start, _ = _content_bounds(c)
