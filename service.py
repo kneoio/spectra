@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from chain import HEAD_SEC, TAIL_SEC, render_chain
 from mixer import GRID_SOURCES, camelot, plan_mix, plan_transition
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -312,6 +313,18 @@ def _check_offsets(*offsets: float) -> None:
         raise ValueError("a_offset_sec and c_offset_sec must be >= 0")
 
 
+def _request_ref(value: str | None) -> str:
+    """The caller's request id if it is safe to log, else a new one."""
+    return value if value and re.fullmatch(r"[\w-]{1,64}", value, re.ASCII) else uuid.uuid4().hex[:8]
+
+
+def _plan_summary(plan: dict) -> str:
+    a, c = plan["a"], plan["c"]
+    return (f"{plan.get('strategy')}, a {a.get('bpm')} bpm {a.get('key')} at {a.get('mix_start_sec')}s, "
+            f"c {c.get('bpm')} bpm {c.get('key')} from {c.get('start_from_sec')}s, "
+            f"overlap {plan.get('overlap_sec')}s, score {plan.get('score')}")
+
+
 def _mix_headers(plan: dict) -> dict:
     headers = {"X-Mix-Plan": json.dumps(plan)}
     if "transition" in plan:
@@ -452,6 +465,7 @@ async def mix_tracks(
     a_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_a excerpt starts; plan.transition times are reported in full-song positions"),
     c_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_c excerpt starts"),
     analyze_songs: str = Form("", description="which songs to describe in the X-Mix-Analysis header (bpm, key, genre, mood): any of a and c, e.g. ac"),
+    x_request_id: str | None = Header(None, description="id of the caller's request, to find it in the logs"),
 ) -> FileResponse:
     """Without files_b: analyze A's tail and C's head, plan a beat-aligned
     crossfade (mixer.plan_mix) and render it. With files_b: A and the B tracks
@@ -463,6 +477,8 @@ async def mix_tracks(
     grid = grid or (analysis.grid if analysis else DEFAULT_MIX_GRID)
     owned: list[str] = []
     tmp_out = None
+    ref = _request_ref(x_request_id)
+    started = time.monotonic()
     try:
         _check_format(format)
         _check_grid(grid)
@@ -470,6 +486,9 @@ async def mix_tracks(
         user_plan = _check_plan(plan) if plan is not None else None
         path_a, path_c = await _mix_sources(_upload(file_a), _upload(file_c), analysis, owned, fragment_a_id, fragment_c_id)
         tmp_b = await _save_uploads(_present(files_b), owned)
+        logger.info("Mix [%s] files: a %d B from %.3fs, c %d B from %.3fs, transition_only=%s format=%s analyze=%r",
+                    ref, os.path.getsize(path_a), a_offset_sec, os.path.getsize(path_c), c_offset_sec,
+                    transition_only, format, analyze_songs)
         fd, tmp_out = tempfile.mkstemp(suffix=f".{format}")
         os.close(fd)
 
@@ -477,14 +496,20 @@ async def mix_tracks(
             mix_plan = await run_in_threadpool(render_chain, path_a, tmp_b, path_c, tmp_out, head_sec, tail_sec, None, format)
         else:
             mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid, transition_only)
+            logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
             await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only)
 
+        logger.info("Mix [%s] rendered at %.1fs", ref, time.monotonic() - started)
         headers = _mix_headers(mix_plan)
         songs = {s: p for s, p in (("a", path_a), ("c", path_c)) if s in analyze_songs}
         if songs:
             headers["X-Mix-Analysis"] = json.dumps({s: await run_in_threadpool(_song_info, p) for s, p in songs.items()})
+
+        logger.info("Mix [%s] done at %.1fs: %d B, headers %s", ref, time.monotonic() - started,
+                    os.path.getsize(tmp_out), {k: len(v) for k, v in headers.items()})
+        headers["X-Request-Id"] = ref
 
         return FileResponse(
             tmp_out,
@@ -493,14 +518,16 @@ async def mix_tracks(
             headers=headers,
             background=BackgroundTask(_cleanup, *owned, tmp_out),
         )
-    except HTTPException:
+    except HTTPException as e:
+        logger.warning("Mix [%s] refused at %.1fs: %s %s", ref, time.monotonic() - started, e.status_code, e.detail)
         _cleanup(*owned, tmp_out)
         raise
     except (ValueError, RuntimeError) as e:
+        logger.warning("Mix [%s] not possible at %.1fs", ref, time.monotonic() - started, exc_info=True)
         _cleanup(*owned, tmp_out)
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
-        logger.exception("Mix failed (analysis_id=%s)", analysis_id)
+        logger.exception("Mix [%s] failed at %.1fs (analysis_id=%s)", ref, time.monotonic() - started, analysis_id)
         _cleanup(*owned, tmp_out)
         raise HTTPException(status_code=500, detail=str(e)) from e
 
