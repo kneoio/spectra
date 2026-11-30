@@ -42,6 +42,11 @@ class Strategy(StrEnum):
     BASS_HOLD = "bass_hold"
     PAD_HOLD = "pad_hold"
     PAD_BLEND = "pad_blend"
+    ECHO_OUT = "echo_out"
+    BIG_ECHO_OUT = "big_echo_out"
+    REVERB_OUT = "reverb_out"
+    BIG_REVERB_OUT = "big_reverb_out"
+    FILTER_SWEEP = "filter_sweep"
 
     @property
     def label(self) -> str:
@@ -136,12 +141,20 @@ def _periodicity(track, i0: int, i1: int) -> float:
     return max((float((flux[:-n] * flux[n:]).sum()) / energy for n in lags if len(flux) > 2 * n), default=0.0)
 
 
-def _fade_start(track) -> float:
+def fade_start(track) -> float:
     """Where the track last is near its full level (before a fade-out)."""
     n = max(1, int(round(PERC_WINDOW_SEC / track.hop)))
     power = np.convolve(10 ** (track.rms_db / 10), np.ones(n) / n, mode="same")
     level = 10 * np.log10(power + 1e-12)
     return float(track.times[np.nonzero(level >= np.percentile(level, 90) - GROOVE_FADE_DB)[0][-1]])
+
+
+def drumminess(track, t0: float, t1: float) -> float:
+    """Median of the per-second drum hits (see _flux) between two times."""
+    n = max(1, int(round(PERC_WINDOW_SEC / track.hop)))
+    flux = _flux(track)[int(track.index(t0)):int(track.index(t1))]
+    count = max(1, len(flux) // n)
+    return float(np.median([np.percentile(w, PERC_PERCENTILE) for w in np.array_split(flux, count)]))
 
 
 def _hits(track, beats: np.ndarray) -> np.ndarray:
@@ -229,7 +242,7 @@ def find_groove(track, at_end: bool, attack: dict) -> Groove | None:
     beats; the beats are then placed on the low-end attacks."""
     if len(track.beats) < GROOVE_MIN_BEATS or track.bpm <= 0:
         return None
-    limit = _fade_start(track) if at_end else np.inf
+    limit = fade_start(track) if at_end else np.inf
     period = 60 / track.bpm
     best = None
     for shift in (0.0, period / 2):

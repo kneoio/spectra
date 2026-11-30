@@ -247,6 +247,8 @@ def _absolutize_plan(plan: dict, a_offset_sec: float) -> dict:
     for key in ("from_sec", "to_sec", "loop_start_sec"):
         if hold and key in hold:
             hold[key] = round(hold[key] + a_offset_sec, 4)
+    if "effect" in plan["a"]:
+        plan["a"]["effect"]["cut_sec"] = round(plan["a"]["effect"]["cut_sec"] + a_offset_sec, 4)
     return plan
 
 
@@ -259,7 +261,9 @@ def _check_plan(plan_json: str) -> dict:
         a_start, a_stop = float(plan["a"]["mix_start_sec"]), float(plan["a"]["stop_sec"])
         c_start = float(plan["c"]["start_from_sec"])
         float(plan["c"].get("gain_db", 0.0))
-        plan["a"].pop("hold", None)  # only the planner may make A play past its own audio
+        for key in ("hold", "effect"):  # only the planner may make A play past its own audio
+            plan["a"].pop(key, None)
+        plan["c"].pop("delay_sec", None)
         tempo = plan["tempo"]
         automation = plan["automation"]
     except (ValueError, TypeError, KeyError) as e:

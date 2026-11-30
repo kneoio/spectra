@@ -2,9 +2,12 @@
 spectral maps: beat-aligned entry/exit points, tempo rate, gain match and
 per-band-group crossfade automation placed where the two maps clash least."""
 
+import zlib
+
 import numpy as np
 
-from strategies import BASS_LOOP_BEATS, Strategy, find_groove, pad_at_end, pad_at_start
+from strategies import (BASS_LOOP_BEATS, Strategy, drumminess, fade_start, find_groove, pad_at_end,
+                        pad_at_start)
 
 SCORE_BANDS = ("sub", "bass")
 BAND_GROUPS = {"low": ("sub", "bass"), "mid": ("low_mid", "mid"), "high": ("high_mid", "presence", "air")}
@@ -38,6 +41,20 @@ PAD_LEAD_SEC = 1.0  # original pad before the stretched part, so the clip starts
 PAD_END_MARGIN_SEC = 0.5
 # A straight grid is trusted this many beats past the groove it was fitted on.
 GROOVE_TRUST_BEATS = 16
+
+# Effects: A ends in one where the songs cannot be blended well.
+BAD_SCORE = 0.45
+EFFECT_LEAD_BEATS = 4
+EFFECT_BPM_RANGE = (80.0, 160.0)
+SOFT_DRUMS = 6.5
+BIG_ROOM_SEC = 4.0
+BIG_ONE_IN = 4
+FILTER_BEATS = 16
+FILTER_BASS_SWAP = 0.4
+ECHO = {"repeats": 7, "feedback": 0.72, "delay_beats": 1.0, "enter_beats": 4, "tail_beats": 8}
+BIG_ECHO = {"repeats": 16, "feedback": 0.87, "delay_beats": 0.75, "enter_beats": 6, "tail_beats": 16}
+REVERB = {"decay_sec": 8.0, "level": 0.7, "enter_sec": 1.5, "tail_sec": 5.0}
+BIG_REVERB = {"decay_sec": 20.0, "level": 0.9, "enter_sec": 3.5, "tail_sec": 11.0}
 
 
 class Track:
@@ -237,8 +254,8 @@ def _gain_db(a: Track, c: Track, a_in: float, c_out: float) -> float:
 
 
 def _hold_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float, rate: float, matched: bool,
-               length: float, beats: int, hold: dict, automation: dict,
-               grid_a: dict, grid_c: dict) -> dict:
+               length: float, beats: int, special: dict, automation: dict,
+               grid_a: dict, grid_c: dict, delay: float = 0.0) -> dict:
     cam_a, cam_c = camelot(a.key, a.scale), camelot(c.key, c.scale)
     return {
         "strategy": strategy.value,
@@ -250,12 +267,13 @@ def _hold_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float,
             "key": f"{a.key} {a.scale}",
             "camelot": cam_a,
             "grid": grid_a,
-            "hold": hold,
+            **special,
         },
         "c": {
             "start_from_sec": round(c_in, 3),
+            "delay_sec": round(delay, 3),
             "playback_rate": round(rate, 4),
-            "gain_db": round(_gain_db(a, c, a_in, c_in + length * rate), 1) + 0.0,
+            "gain_db": round(_gain_db(a, c, a_in, c_in + (length - delay) * rate), 1) + 0.0,
             "bpm": c.bpm,
             "key": f"{c.key} {c.scale}",
             "camelot": cam_c,
@@ -306,7 +324,7 @@ def _pad_plan(a: Track, c: Track) -> dict | None:
             "duration_sec": round(length - PAD_LEAD_SEC, 3)}
     none = {"source": "none", "strength": 0.0}
     return _hold_plan(strategy, a, c, a_in, c_in, 1.0, False, length,
-                      int(round(length * a.bpm / 60)), hold, bands, none, none)
+                      int(round(length * a.bpm / 60)), {"hold": hold}, bands, none, none)
 
 
 def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict) -> dict | None:
@@ -366,15 +384,113 @@ def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict) -> dict | N
     }
     strategy = Strategy.KICK_HOLD if ga.kind == "kick" else Strategy.BASS_HOLD
     info = lambda g: {"source": "groove", "residual_ms": round(g.residual * 1000, 1)}
-    return _hold_plan(strategy, a, c, a_in, c_in, rate, matched, length, beats, hold, bands,
+    return _hold_plan(strategy, a, c, a_in, c_in, rate, matched, length, beats, {"hold": hold}, bands,
                       info(ga), info(gc))
+
+
+def _effect_beat(bpm: float) -> float:
+    low, high = EFFECT_BPM_RANGE
+    while bpm < low:
+        bpm *= 2
+    while bpm > high:
+        bpm /= 2
+    return 60 / bpm
+
+
+def _effect_plan(a: Track, c: Track) -> dict | None:
+    """The songs do not blend: A ends in an effect and C starts as it begins by
+    itself, on A's beat. Soft endings ring out in a reverb, rhythmic ones echo,
+    the rest is swept away by a filter. With room in C, or now and then, the
+    effect is a drastic one."""
+    if a.bpm <= 0 or not len(a.beats):
+        return None
+    beat = _effect_beat(a.bpm)
+    limit = min(fade_start(a), float(a.times[-1]))
+    before = a.beats[a.beats <= limit]
+    if not len(before):
+        return None
+    cut = float(before[-1])
+    c_in = max(0.0, _content_bounds(c)[0] - HOLD_PRE_SEC)
+    intro_end = c.times[-1]
+    for t in np.arange(c_in, c.times[-1] - 2, 1.0):
+        if drumminess(c, t, t + 2) > SOFT_DRUMS:
+            intro_end = t
+            break
+    seed = zlib.crc32(f"{a.bpm}{a.key}{a.scale}{c.bpm}{c.key}{c.scale}".encode())
+    drastic = bool(intro_end - c_in >= BIG_ROOM_SEC or seed % BIG_ONE_IN == 0)
+
+    soft = drumminess(a, max(a.times[0], cut - 8), cut) < SOFT_DRUMS
+    steady = float(np.std(np.diff(a.beats[-16:]))) < 0.03 * 60 / a.bpm if len(a.beats) >= 8 else False
+    if not soft and not steady:
+        return _filter_plan(a, c, cut, c_in, beat)
+
+    # C's first beat falls on A's beat.
+    first = float(c.beats[0]) if len(c.beats) else c_in
+    lead = EFFECT_LEAD_BEATS * beat
+    a_in = cut - lead
+    if a_in < a.times[0] + CONTEXT_SEC:
+        return None
+    if soft:
+        size = BIG_REVERB if drastic else REVERB
+        strategy = Strategy.BIG_REVERB_OUT if drastic else Strategy.REVERB_OUT
+        effect = {"kind": "reverb", "decay_sec": size["decay_sec"], "level": size["level"]}
+        enter, tail = size["enter_sec"], size["tail_sec"]
+    else:
+        size = BIG_ECHO if drastic else ECHO
+        strategy = Strategy.BIG_ECHO_OUT if drastic else Strategy.ECHO_OUT
+        effect = {"kind": "echo", "repeats": size["repeats"], "feedback": size["feedback"],
+                  "delay_sec": round(size["delay_beats"] * beat, 4), "source_sec": round(beat, 4)}
+        enter, tail = size["enter_beats"] * beat, size["tail_beats"] * beat
+    effect |= {"cut_sec": round(cut, 4), "drastic": drastic}
+    enter -= (first - c_in + enter) % beat if first - c_in < 8 else 0.0
+    delay = lead + max(enter, 0.0)
+    length = lead + tail
+    if c_in + length - delay + C_END_MARGIN_SEC > c.duration:
+        return None
+
+    kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, 1.0)
+    flat = [kf(0, 0, 0), kf(length, 0, 0)]
+    none = {"source": "none", "strength": 0.0}
+    return _hold_plan(strategy, a, c, a_in, c_in, 1.0, False, length, int(round(length / beat)),
+                      {"effect": effect}, {band: list(flat) for band in BAND_GROUPS}, none, none, delay)
+
+
+def _filter_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> dict | None:
+    length = FILTER_BEATS * beat
+    a_in = cut - length
+    if a_in < a.times[0] + CONTEXT_SEC or c_in + length + C_END_MARGIN_SEC > c.duration:
+        return None
+    kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, 1.0)
+    swap = length * FILTER_BASS_SWAP
+    bands = {
+        "low": [kf(0, 0, MUTE_DB), kf(swap - beat / 2, 0, MUTE_DB), kf(swap + beat / 2, MUTE_DB, 0),
+                kf(length, MUTE_DB, 0)],
+        "mid": _two_fades(kf, (length * 0.5, length), (0, beat * 2), length),
+        "high": _two_fades(kf, (length * 0.6, length), (0, beat * 2), length),
+    }
+    none = {"source": "none", "strength": 0.0}
+    effect = {"kind": "filter", "cut_sec": round(cut, 4), "open_sec": round(length * 0.7, 3), "drastic": False}
+    return _hold_plan(Strategy.FILTER_SWEEP, a, c, a_in, c_in, 1.0, False, length, FILTER_BEATS,
+                      {"effect": effect}, bands, none, none)
 
 
 def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str = "beats") -> dict:
     """The plan for a transition clip: a special strategy where the songs allow
     one, else plan_mix. A held A plays past its own audio (see a.hold)."""
     a, c = Track(map_a), Track(map_c)
-    return _pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c) or plan_mix(map_a, map_c, grid)
+    plan = _pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c)
+    if plan:
+        return plan
+    try:
+        plan = plan_mix(map_a, map_c, grid)
+    except ValueError:
+        plan = None
+    if plan and plan["tempo_matched"] and plan["score"]["total"] < BAD_SCORE:
+        return plan
+    special = _effect_plan(a, c)
+    if special or plan:
+        return special or plan
+    raise ValueError("segments too short for any beat-aligned overlap")
 
 
 def plan_mix(map_a: dict, map_c: dict, grid: str = "beats") -> dict:

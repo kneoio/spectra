@@ -16,6 +16,8 @@ import pyrubberband as pyrb
 import soundfile as sf
 from scipy import ndimage, signal
 
+from effects import end_with_effect, sweep
+
 FFMPEG_PATH = os.environ.get("FFMPEG_PATH", "ffmpeg")
 RENDER_SR = 44100
 OPUS_SR = 48000
@@ -261,9 +263,11 @@ def _groove_loop(a_audio: np.ndarray, sr: int, hold: dict) -> np.ndarray:
 
 
 def build_a_output(a_audio: np.ndarray, sr: int, plan: dict) -> np.ndarray:
-    """A's audio, with the part after a.hold's from_sec replaced by the held sound
-    (its groove looped, or its pad stretched) up to a.stop_sec."""
-    hold = plan["a"].get("hold")
+    """A's audio up to a.stop_sec, with the part after a.hold's from_sec replaced by
+    the held sound (its groove looped, or its pad stretched), or ending in a.effect."""
+    hold, effect = plan["a"].get("hold"), plan["a"].get("effect")
+    if effect:
+        return end_with_effect(a_audio, sr, effect, plan["a"]["mix_start_sec"], plan["a"]["stop_sec"])
     if hold:
         start = int(round(hold["from_sec"] * sr))
         need = int(round(hold["duration_sec"] * sr))
@@ -298,12 +302,17 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
 
     c_audio = load_audio(path_c, sr)
     c_out = build_c_output(c_audio, sr, plan, keylock)
+    delay = float(plan["c"].get("delay_sec", 0.0))
+    opening = (plan["a"].get("effect") or {}).get("open_sec")
+    if opening:
+        n = min(int(opening * sr), len(c_out))
+        c_out[:n] = sweep(c_out[:n], sr, np.linspace(0.75, 0, n), "low")
     gain_db = np.full(len(c_out), float(plan["c"].get("gain_db", 0.0)))
     if c_gain_release_sec:
-        gain_db *= np.clip(1 - np.arange(len(c_out)) / (c_gain_release_sec * sr), 0.0, 1.0)
-    c_mixed = _shaped(c_out, automation, "c_db", sr, t0=0.0) * (10 ** (gain_db / 20))[:, None]
+        gain_db *= np.clip(1 - np.arange(len(c_out)) / ((c_gain_release_sec - delay) * sr), 0.0, 1.0)
+    c_mixed = _shaped(c_out, automation, "c_db", sr, t0=delay) * (10 ** (gain_db / 20))[:, None]
 
-    c_start_sample = int(round(plan["a"]["mix_start_sec"] * sr))
+    c_start_sample = int(round((plan["a"]["mix_start_sec"] + delay) * sr))
     total_len = max(len(a_mixed), c_start_sample + len(c_mixed))
     mix = np.zeros((total_len, 2), dtype=np.float64)
     mix[:len(a_mixed)] += a_mixed
@@ -344,7 +353,8 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
     C continues from c_resume_sec of its own file at normal speed."""
     start_sec = float(plan["a"]["mix_start_sec"])
     c_start = float(plan["c"]["start_from_sec"])
-    overlap_sec = float(plan["a"]["stop_sec"]) - start_sec
+    delay = float(plan["c"].get("delay_sec", 0.0))
+    overlap_sec = float(plan["a"]["stop_sec"]) - start_sec - delay
     pts = sorted(plan["tempo"], key=lambda p: p["c_time"])
     local = [{"c_time": p["c_time"] - c_start, "rate": p["rate"]} for p in pts]
     segments = _expand_ramp_segments(_rate_segments(local, local[-1]["c_time"]))
@@ -359,7 +369,7 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
         c_resume_sec += ORIGINAL_TAIL_SEC
     return {
         "a_start_sec": round(start_sec, 3),
-        "duration_sec": round(int(round(warped_sec * sr)) / sr, 3),
+        "duration_sec": round(int(round((delay + warped_sec) * sr)) / sr, 3),
         "c_resume_sec": round(c_resume_sec, 3),
     }
 
