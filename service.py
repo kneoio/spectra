@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from analysis import analyze, get_model_bundle, is_music, low_attack, spectral_map, vocal_segments
+from analysis import analyze, get_model_bundle, is_music, beat_attacks, spectral_map, vocal_segments
 from transition import transition_report
 from db import get_original_file_key, save_analysis
 from models_setup import ensure_models
@@ -399,7 +399,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         map_c = spectral_map(path_c, "head", seconds)
     if transition_only:
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
-        attack_a, attack_c = low_attack(path_a, "tail", tail_sec), low_attack(path_c, "head", seconds)
+        attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid)
     else:
         plan = plan_mix(map_a, map_c, grid)

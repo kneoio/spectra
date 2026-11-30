@@ -189,7 +189,8 @@ SPECTRAL_MAP_FRAME_SIZE = 2048
 SPECTRAL_MAP_HOP_SIZE = 1024
 LOW_ONSET_CUTOFF_HZ = 150.0
 LOW_ATTACK_BAND_HZ = (35.0, 150.0)
-LOW_ATTACK_HOP_SEC = 0.002
+SNARE_ATTACK_BAND_HZ = (1500.0, 6000.0)
+ATTACK_HOP_SEC = 0.002
 LOW_ONSET_HOP_SEC = 0.005
 LOW_ONSET_RISE_DB = 10.0
 LOW_ONSET_MIN_GAP_SEC = 0.1
@@ -298,21 +299,24 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
     }
 
 
-def low_attack(path: str, segment: str, seconds: float) -> dict:
-    """How sharply the low end rises over the segment, finely enough (2 ms) to
-    place a beat grid on the hits."""
+def beat_attacks(path: str, segment: str, seconds: float) -> dict:
+    """How sharply the low end (kick, bass) and the snare range rise over the
+    segment, finely enough (2 ms) to place a beat grid on the hits. The low end
+    counts quiet hits too; in the snare range the loud ones stand out of the hats."""
     sr = SPECTRAL_MAP_SR
     audio, _ = _load_mono(path, sample_rate=sr)
-    seg = _segment_audio(audio, segment, seconds, sr)
-    sos = signal.butter(2, LOW_ATTACK_BAND_HZ, btype="band", fs=sr, output="sos")
-    power = signal.sosfilt(sos, seg.astype(np.float64)) ** 2
-    hop = int(LOW_ATTACK_HOP_SEC * sr)
-    n = len(power) // hop
-    level = np.sqrt(power[:n * hop].reshape(n, hop).mean(axis=1))
-    level = signal.lfilter(np.ones(5) / 5, 1, level)
-    rise = np.maximum(0, np.diff(np.log(level + 1e-3 * level.max() + 1e-12), prepend=0))
-    rise[0] = 0
-    return {"hop_sec": hop / sr, "values": rise}
+    seg = _segment_audio(audio, segment, seconds, sr).astype(np.float64)
+    hop = int(ATTACK_HOP_SEC * sr)
+
+    def level(band: tuple[float, float]) -> np.ndarray:
+        power = signal.sosfilt(signal.butter(2, band, btype="band", fs=sr, output="sos"), seg) ** 2
+        n = len(power) // hop
+        return signal.lfilter(np.ones(5) / 5, 1, np.sqrt(power[:n * hop].reshape(n, hop).mean(axis=1)))
+
+    low, snare = level(LOW_ATTACK_BAND_HZ), level(SNARE_ATTACK_BAND_HZ)
+    low_rise = np.maximum(0, np.diff(np.log(low + 1e-3 * low.max() + 1e-12), prepend=0))
+    low_rise[0] = 0
+    return {"hop_sec": hop / sr, "low": low_rise, "snare": np.maximum(0, np.diff(snare, prepend=snare[0]))}
 
 
 def _merge_segments(active: np.ndarray, hop: float, patch: float, limit: float) -> list[dict]:

@@ -31,6 +31,12 @@ FOLD_BINS = 64
 FOLD_PERIODS = np.linspace(0.996, 1.004, 33)
 MIN_PEAK = 1.9
 MAX_SECOND_PEAK = 0.85
+PEAK_BINS = 8
+# A snare hits every second beat, so its attacks are laid over two beats.
+SNARE_FOLD_BINS = 128
+SNARE_MIN_PEAK = 2.5
+SNARE_MAX_SECOND_PEAK = 0.6
+SNARE_MAX_DRIFT_SEC = 0.012
 LOW_BANDS = ("sub", "bass")
 
 
@@ -40,6 +46,7 @@ class Strategy(StrEnum):
     BEAT_MATCH = "beat_match"
     KICK_HOLD = "kick_hold"
     BASS_HOLD = "bass_hold"
+    SNARE_HOLD = "snare_hold"
     PAD_HOLD = "pad_hold"
     PAD_BLEND = "pad_blend"
     ECHO_OUT = "echo_out"
@@ -51,9 +58,6 @@ class Strategy(StrEnum):
     @property
     def label(self) -> str:
         return self.value.replace("_", " ").title()
-
-
-HOLD_KINDS = ("kick", "bass", "pad")
 
 
 @dataclass
@@ -185,31 +189,32 @@ def _fit(beats: np.ndarray, anchors: np.ndarray, period: float) -> tuple[float, 
     return float(start), float(step), float(np.sqrt(np.mean(off ** 2)))
 
 
-def _fold(t: np.ndarray, rise: np.ndarray, period: float) -> np.ndarray:
-    """The attacks of the window laid over one beat, smoothed, 1.0 on average."""
-    hist = np.bincount((t % period / period * FOLD_BINS).astype(int) % FOLD_BINS, rise, minlength=FOLD_BINS)
+def _fold(t: np.ndarray, rise: np.ndarray, period: float, bins: int) -> np.ndarray:
+    """The attacks of the window laid over one period, smoothed, 1.0 on average."""
+    hist = np.bincount((t % period / period * bins).astype(int) % bins, rise, minlength=bins)
     hist = (np.roll(hist, 1) + hist + np.roll(hist, -1)) / 3
     return hist / (hist.mean() + 1e-12)
 
 
-def _place_on_attacks(attack: dict, start: float, period: float, beats: int) -> tuple[float, float] | None:
-    """(start, period) moved so the beats sit on the low-end hits, or None when
-    the hits do not clearly favour one place in the beat."""
-    rise = np.asarray(attack["values"])
-    t = np.arange(len(rise)) * attack["hop_sec"] - start
-    inside = (t >= -period / 2) & (t < (beats - 0.5) * period)
-    t, rise = t[inside] + period / 2, rise[inside]
+def _place(rise: np.ndarray, hop: float, start: float, period: float, span: float, bins: int,
+           min_peak: float, max_second: float) -> tuple[float, float] | None:
+    """(start, period) moved so that the period's start sits on the hits of the
+    `span` seconds from `start`, or None when the hits do not clearly favour one
+    place in the period."""
+    t = np.arange(len(rise)) * hop - start + period / 2
+    inside = (t >= 0) & (t < span)
+    t, rise = t[inside], rise[inside]
     if not rise.sum():
         return None
-    best = max(FOLD_PERIODS, key=lambda f: _fold(t, rise, period * f).max())
-    step = period * best
-    fold = _fold(t, rise, step)
+    step = period * max(FOLD_PERIODS, key=lambda f: _fold(t, rise, period * f, bins).max())
+    fold = _fold(t, rise, step, bins)
     k = int(fold.argmax())
-    away = np.abs((np.arange(FOLD_BINS) - k + FOLD_BINS // 2) % FOLD_BINS - FOLD_BINS // 2)
-    if fold[k] < MIN_PEAK or fold[away > FOLD_BINS // 8].max() > MAX_SECOND_PEAK * fold[k]:
+    away = np.abs((np.arange(bins) - k + bins // 2) % bins - bins // 2)
+    if fold[k] < min_peak or fold[away > PEAK_BINS].max() > max_second * fold[k]:
         return None
     near = np.arange(-2, 3)
-    phase = (k + 0.5 + float((near * fold[(k + near) % FOLD_BINS]).sum() / fold[(k + near) % FOLD_BINS].sum())) / FOLD_BINS
+    weight = fold[(k + near) % bins]
+    phase = (k + 0.5 + float((near * weight).sum() / weight.sum())) / bins
     return start + ((phase - 0.5 * period / step + 0.5) % 1.0 - 0.5) * step, step
 
 
@@ -236,10 +241,10 @@ def _kind(track, start: float, period: float, beats: int, coverage: float) -> st
     return kind if best >= MIN_PRONOUNCED else None
 
 
-def find_groove(track, at_end: bool, attack: dict) -> Groove | None:
-    """The steady beat the track leaves with (at_end) or comes in with. The
-    tempo comes from the kick hits where there are enough, else from the detected
-    beats; the beats are then placed on the low-end attacks."""
+def _steady_beats(track, at_end: bool) -> tuple[float, float, int, float, float] | None:
+    """(start, period, beats, kick coverage, residual) of the steady beat the track
+    leaves with (at_end) or comes in with. The tempo comes from the kick hits where
+    there are enough, else from the detected beats."""
     if len(track.beats) < GROOVE_MIN_BEATS or track.bpm <= 0:
         return None
     limit = fade_start(track) if at_end else np.inf
@@ -273,8 +278,47 @@ def find_groove(track, at_end: bool, attack: dict) -> Groove | None:
     if residual > MAX_RESIDUAL_SEC or abs(step / period - 1) > 0.03:
         return None
     count = int(round((beats[-1] - start) / step)) + 1
-    placed = _place_on_attacks(attack, start, step, count)
+    return start, step, count, coverage, residual
+
+
+def find_groove(track, at_end: bool, attack: dict) -> Groove | None:
+    """The steady beat at an edge of the track, its beats on the low-end attacks."""
+    steady = _steady_beats(track, at_end)
+    if steady is None:
+        return None
+    start, step, count, coverage, residual = steady
+    placed = _place(attack["low"], attack["hop_sec"], start, step, count * step, FOLD_BINS,
+                    MIN_PEAK, MAX_SECOND_PEAK)
     if placed is None:
         return None
     start, step = placed
     return Groove(start, step, count, _kind(track, start, step, count, coverage), residual)
+
+
+def find_snare(track, at_end: bool, attack: dict) -> Groove | None:
+    """The steady beat at an edge of the track where a snare clearly hits every
+    second beat; beat 0, 2, 4.. are the snares."""
+    steady = _steady_beats(track, at_end)
+    if steady is None:
+        return None
+    start, step, count, _, residual = steady
+    placed = _place(attack["snare"], attack["hop_sec"], start, 2 * step, count * step, SNARE_FOLD_BINS,
+                    SNARE_MIN_PEAK, SNARE_MAX_SECOND_PEAK)
+    if placed is None or _drift(attack["snare"], attack["hop_sec"], *placed, count // 2) > SNARE_MAX_DRIFT_SEC:
+        return None
+    return Groove(placed[0], placed[1] / 2, count, "snare", residual)
+
+
+def _drift(rise: np.ndarray, hop: float, start: float, period: float, hits: int) -> float:
+    """How far the hits of the first and of the second half of the groove are from
+    the straight grid through all of it."""
+    t = np.arange(len(rise)) * hop - start + period / 2
+    worst = 0.0
+    for h0, h1 in ((0, hits // 2), (hits // 2, hits)):
+        inside = (t >= h0 * period) & (t < h1 * period)
+        if not rise[inside].sum():
+            return np.inf
+        fold = _fold(t[inside], rise[inside], period, SNARE_FOLD_BINS * 2)
+        off = ((int(fold.argmax()) + 0.5) / len(fold) - 0.5) * period
+        worst = max(worst, abs(off))
+    return worst

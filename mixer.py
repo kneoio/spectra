@@ -6,7 +6,7 @@ import zlib
 
 import numpy as np
 
-from strategies import (BASS_LOOP_BEATS, Strategy, drumminess, fade_start, find_groove, pad_at_end,
+from strategies import (BASS_LOOP_BEATS, Strategy, drumminess, fade_start, find_groove, find_snare, pad_at_end,
                         pad_at_start)
 
 SCORE_BANDS = ("sub", "bass")
@@ -18,6 +18,8 @@ MAX_TEMPO_SHIFT = 0.08
 # In a transition C must not be heard slowing down after the mix, so it may be
 # sped up to match A only this little; slowed down to match, it speeds up after.
 MAX_TRANSITION_SPEEDUP = 0.02
+# Beats are only matched if C's own come within this many beats of its entry.
+MAX_LATE_BEATS = 8
 RATE_RETURN_BEATS = 32
 # Audio of C left after its tempo curve: a transition clip ends on C's own samples.
 C_END_MARGIN_SEC = 0.5
@@ -35,6 +37,7 @@ HOLD_LEAD_BEATS = 8
 HOLD_BEATS = 16
 HOLD_BEATS_CHOICES = (12, 16, 20)
 KICK_LOOP_BEATS = 4
+SNARE_LOOP_BEATS = 4
 HOLD_PRE_SEC = 0.02
 SWAP_GROOVE_BEATS = 8
 PAD_OVERLAP_SEC = (13.0, 18.0)
@@ -373,6 +376,18 @@ def _pad_plan(a: Track, c: Track) -> dict | None:
                       int(round(length * a.bpm / 60)), {"hold": hold}, bands, none, none)
 
 
+def _beats_start(c: Track, c_in: float) -> float:
+    """Where C's drums begin, at or after c_in; its end if they do not."""
+    for t in np.arange(c_in, c.times[-1] - 2, 0.5):
+        if drumminess(c, t, t + 2) > SOFT_DRUMS:
+            return float(t)
+    return float(c.times[-1])
+
+
+def _beats_late(c: Track, c_in: float) -> bool:
+    return _beats_start(c, c_in) - c_in > MAX_LATE_BEATS * 60 / c.bpm
+
+
 def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats: int) -> dict | None:
     """The beats fit: after A's groove ends only its kick (or bassline) is kept
     going as a loop, C comes in above it, and then C's low end takes over."""
@@ -405,7 +420,7 @@ def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats:
     while c_in < 0:
         k += 1
         c_in = gc.at(k)
-    if k + swap_beat + SWAP_GROOVE_BEATS > gc.beats + GROOVE_TRUST_BEATS:
+    if k + swap_beat + SWAP_GROOVE_BEATS > gc.beats + GROOVE_TRUST_BEATS or _beats_late(c, c_in):
         return None
     c_out = c_in + length * rate
     if c_out > c.times[-1] or c_out > c.duration - C_END_MARGIN_SEC:
@@ -434,6 +449,56 @@ def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats:
                       info(ga), info(gc))
 
 
+def _snare_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats: int) -> dict | None:
+    """Both songs have a clear snare: A thins out to its snare alone, which carries
+    on as a loop while C, snare on snare, takes over from below."""
+    ga, gc = find_snare(a, True, attack_a), find_snare(c, False, attack_c)
+    if ga is None or gc is None:
+        return None
+    rate, matched = tempo_rate(ga.bpm, gc.bpm, MAX_TRANSITION_SPEEDUP)
+    if not matched or abs(rate - ga.bpm / gc.bpm) > 1e-9:
+        return None
+    beat = ga.period
+    last = (ga.beats - 1) // 2 * 2
+    hold_at = ga.at(last)
+    a_in = hold_at - HOLD_LEAD_BEATS * beat
+    if a_in < a.times[0] + CONTEXT_SEC:
+        return None
+
+    beats = HOLD_LEAD_BEATS + hold_beats
+    length, lead = beats * beat, HOLD_LEAD_BEATS * beat
+    k = 2 * int(np.ceil((_content_bounds(c)[0] - c.hop - gc.start) / gc.period / 2))
+    k = max(k, 2 * int(np.ceil(-gc.start / gc.period / 2)), -HOLD_LEAD_BEATS)
+    if k + HOLD_LEAD_BEATS + SWAP_GROOVE_BEATS > gc.beats + GROOVE_TRUST_BEATS:
+        return None
+    c_in = gc.at(k)
+    c_out = c_in + length * rate
+    if c_in < 0 or _beats_late(c, c_in) or c_out > c.times[-1] or c_out > c.duration - C_END_MARGIN_SEC:
+        return None
+
+    kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, rate)
+    ramp = beat / 8
+    bands = {
+        "low": [kf(0, 0, MUTE_DB), kf(lead - ramp, 0, MUTE_DB), kf(lead + ramp, MUTE_DB, 0), kf(length, MUTE_DB, 0)],
+        "mid": _two_fades(kf, (length * 0.999, length), (lead * 0.25, lead * 1.25), length),
+        "high": _two_fades(kf, (length * 0.999, length), (lead * 0.25, lead * 1.25), length),
+    }
+    hold = {
+        "kind": "snare",
+        "lead_sec": round(lead, 4),
+        "from_sec": round(hold_at - HOLD_PRE_SEC, 4),
+        "to_sec": round(hold_at - HOLD_PRE_SEC, 4),
+        "loop_start_sec": round(hold_at - SNARE_LOOP_BEATS * beat - HOLD_PRE_SEC, 4),
+        "loop_beats": SNARE_LOOP_BEATS,
+        "beat_sec": round(beat, 6),
+        "duration_sec": round(length - lead + HOLD_PRE_SEC, 4),
+        "fade_sec": round((hold_beats / 2) * beat, 4),
+    }
+    info = lambda g: {"source": "snare", "residual_ms": round(g.residual * 1000, 1)}
+    return _hold_plan(Strategy.SNARE_HOLD, a, c, a_in, c_in, rate, matched, length, beats, {"hold": hold}, bands,
+                      info(ga), info(gc))
+
+
 def _effect_beat(bpm: float) -> float:
     low, high = EFFECT_BPM_RANGE
     while bpm < low:
@@ -457,11 +522,7 @@ def _effect_plan(a: Track, c: Track) -> dict | None:
         return None
     cut = float(before[-1])
     c_in = max(0.0, _content_bounds(c)[0] - HOLD_PRE_SEC)
-    intro_end = c.times[-1]
-    for t in np.arange(c_in, c.times[-1] - 2, 1.0):
-        if drumminess(c, t, t + 2) > SOFT_DRUMS:
-            intro_end = t
-            break
+    intro_end = _beats_start(c, c_in)
     rng = _variation(a, c)
     drastic = bool(intro_end - c_in >= BIG_ROOM_SEC or rng.integers(BIG_ONE_IN) == 0)
 
@@ -533,14 +594,17 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     a, c = Track(map_a), Track(map_c)
     hold_beats = _vary(_variation(a, c), list(HOLD_BEATS_CHOICES))
     plan = (_pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c, hold_beats)
-            or _groove_plan(a, c, attack_a, attack_c, HOLD_BEATS))
+            or _groove_plan(a, c, attack_a, attack_c, HOLD_BEATS)
+            or _snare_plan(a, c, attack_a, attack_c, hold_beats)
+            or _snare_plan(a, c, attack_a, attack_c, HOLD_BEATS))
     if plan:
         return plan
     try:
         plan = plan_mix(map_a, map_c, grid, MAX_TRANSITION_SPEEDUP)
     except ValueError:
         plan = None
-    if plan and plan["tempo_matched"] and plan["score"]["total"] < BAD_SCORE:
+    if (plan and plan["tempo_matched"] and plan["score"]["total"] < BAD_SCORE
+            and not _beats_late(c, plan["c"]["start_from_sec"])):
         return plan
     special = _effect_plan(a, c)
     if special or plan:
