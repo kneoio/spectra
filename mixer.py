@@ -30,12 +30,13 @@ ALTERNATIVES = 3
 # Holds: the outgoing song is kept going (groove loop or stretched pad) under C.
 HOLD_LEAD_BEATS = 8
 HOLD_BEATS = 16
+HOLD_BEATS_CHOICES = (12, 16, 20)
 KICK_LOOP_BEATS = 4
 HOLD_PRE_SEC = 0.02
 SWAP_GROOVE_BEATS = 8
-PAD_OVERLAP_SEC = 16.0
-PAD_MIN_OVERLAP_SEC = 12.0
-PAD_CLASH_OVERLAP_SEC = 10.0
+PAD_OVERLAP_SEC = (13.0, 18.0)
+PAD_MIN_OVERLAP_SEC = (10.0, 14.0)
+PAD_CLASH_OVERLAP_SEC = (8.0, 11.0)
 PAD_MAX_STRETCH = 2.0
 PAD_LEAD_SEC = 1.0  # original pad before the stretched part, so the clip starts on A's own samples
 PAD_END_MARGIN_SEC = 0.5
@@ -49,12 +50,22 @@ EFFECT_BPM_RANGE = (80.0, 160.0)
 SOFT_DRUMS = 6.5
 BIG_ROOM_SEC = 4.0
 BIG_ONE_IN = 4
-FILTER_BEATS = 16
-FILTER_BASS_SWAP = 0.4
-ECHO = {"repeats": 7, "feedback": 0.72, "delay_beats": 1.0, "enter_beats": 4, "tail_beats": 8}
-BIG_ECHO = {"repeats": 16, "feedback": 0.87, "delay_beats": 0.75, "enter_beats": 6, "tail_beats": 16}
-REVERB = {"decay_sec": 8.0, "level": 0.7, "enter_sec": 1.5, "tail_sec": 5.0}
-BIG_REVERB = {"decay_sec": 20.0, "level": 0.9, "enter_sec": 3.5, "tail_sec": 11.0}
+FILTER_BEATS = [8, 16, 16, 24]
+FILTER_BASS_SWAP = (0.35, 0.5)
+# How much each mix may differ: (low, high) is any value between, [..] one of the
+# list. Whole beats only where the beat is involved; pitch is never varied.
+ECHO = {"feedback": (0.70, 0.80), "delay_beats": [0.75, 1.0, 1.0], "enter_beats": [3, 4, 5],
+        "tail_beats": [6, 8, 10], "level": (0.85, 1.15), "pan_depth": (0.4, 0.7)}
+BIG_ECHO = {"feedback": (0.84, 0.89), "delay_beats": [0.5, 0.75, 1.0], "enter_beats": [4, 6, 8],
+            "tail_beats": [12, 16, 20], "level": (0.9, 1.25), "pan_depth": (0.65, 1.0)}
+REVERB = {"decay_sec": (6.5, 10.0), "level": (0.35, 0.5), "enter_sec": (0.8, 1.8), "tail_sec": (4.5, 6.5),
+          "pan_depth": (0.3, 0.55)}
+BIG_REVERB = {"decay_sec": (16.0, 26.0), "level": (0.45, 0.6), "enter_sec": (1.5, 3.0), "tail_sec": (9.0, 14.0),
+              "pan_depth": (0.55, 0.9)}
+WIDTH = (0.4, 0.8)
+BIG_WIDTH = (0.8, 1.1)
+PAN_STEP_BEATS = [1, 2, 2, 4]
+PAN_SWAP_CHANCE = 0.8
 
 
 class Track:
@@ -290,6 +301,37 @@ def _hold_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float,
     }
 
 
+def _variation(a: Track, c: Track) -> np.random.Generator:
+    """Different for every pair of songs, the same each time for one pair."""
+    text = f"{a.bpm}{a.key}{a.scale}{c.bpm}{c.key}{c.scale}{a.rms_db.sum():.1f}{c.rms_db.sum():.1f}"
+    return np.random.default_rng(zlib.crc32(text.encode()))
+
+
+def _vary(rng: np.random.Generator, setting):
+    if isinstance(setting, list):
+        return setting[int(rng.integers(len(setting)))]
+    return float(rng.uniform(*setting))
+
+
+def _pan_sides(rng: np.random.Generator, count: int, depth: float) -> list[float]:
+    """Places from -depth to depth: the center first, then mostly, not always,
+    changing sides, starting on either."""
+    side, out = (1 if rng.random() < 0.5 else -1), [0.0]
+    while len(out) < count:
+        out.append(round(float(side * depth * rng.uniform(0.45, 1.0)), 2))
+        if rng.random() < PAN_SWAP_CHANCE:
+            side = -side
+    return out
+
+
+def _pan_path(rng: np.random.Generator, beat: float, seconds: float, depth: float) -> list[list[float]]:
+    """A wandering way between the sides that turns on beats: [seconds, side]."""
+    times = [0.0]
+    while times[-1] < seconds:
+        times.append(round(times[-1] + beat * _vary(rng, PAN_STEP_BEATS), 3))
+    return [list(p) for p in zip(times, _pan_sides(rng, len(times), depth))]
+
+
 def _pad_plan(a: Track, c: Track) -> dict | None:
     """A ends on a pad: let it ring, stretched if it is short, while C comes in
     slowly; if C starts on a pad too, the two pads are blended."""
@@ -298,11 +340,12 @@ def _pad_plan(a: Track, c: Track) -> dict | None:
         return None
     pad_c = pad_at_start(c)
     strategy = Strategy.PAD_BLEND if pad_c else Strategy.PAD_HOLD
-    limit = PAD_OVERLAP_SEC if pad_c else PAD_MIN_OVERLAP_SEC
+    rng = _variation(a, c)
+    limit = _vary(rng, PAD_OVERLAP_SEC if pad_c else PAD_MIN_OVERLAP_SEC)
     if pad_c:
         limit = min(limit, pad_c[1] - pad_c[0])
     if not keys_compatible(camelot(a.key, a.scale), camelot(c.key, c.scale)):
-        limit = min(limit, PAD_CLASH_OVERLAP_SEC)
+        limit = min(limit, _vary(rng, PAD_CLASH_OVERLAP_SEC))
 
     pad_end = min(pad_a[1], float(a.times[-1])) - PAD_END_MARGIN_SEC
     have = pad_end - pad_a[0]
@@ -327,7 +370,7 @@ def _pad_plan(a: Track, c: Track) -> dict | None:
                       int(round(length * a.bpm / 60)), {"hold": hold}, bands, none, none)
 
 
-def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict) -> dict | None:
+def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict, hold_beats: int) -> dict | None:
     """The beats fit: after A's groove ends only its kick (or bassline) is kept
     going as a loop, C comes in above it, and then C's low end takes over."""
     ga, gc = find_groove(a, True, attack_a), find_groove(c, False, attack_c)
@@ -341,7 +384,7 @@ def _groove_plan(a: Track, c: Track, attack_a: dict, attack_c: dict) -> dict | N
         return None
 
     beat = ga.period
-    beats = HOLD_LEAD_BEATS + HOLD_BEATS
+    beats = HOLD_LEAD_BEATS + hold_beats
     length = beats * beat
     hold_at = ga.at(ga.beats - 1)
     a_in = hold_at - HOLD_LEAD_BEATS * beat
@@ -416,13 +459,13 @@ def _effect_plan(a: Track, c: Track) -> dict | None:
         if drumminess(c, t, t + 2) > SOFT_DRUMS:
             intro_end = t
             break
-    seed = zlib.crc32(f"{a.bpm}{a.key}{a.scale}{c.bpm}{c.key}{c.scale}".encode())
-    drastic = bool(intro_end - c_in >= BIG_ROOM_SEC or seed % BIG_ONE_IN == 0)
+    rng = _variation(a, c)
+    drastic = bool(intro_end - c_in >= BIG_ROOM_SEC or rng.integers(BIG_ONE_IN) == 0)
 
     soft = drumminess(a, max(a.times[0], cut - 8), cut) < SOFT_DRUMS
     steady = float(np.std(np.diff(a.beats[-16:]))) < 0.03 * 60 / a.bpm if len(a.beats) >= 8 else False
     if not soft and not steady:
-        return _filter_plan(a, c, cut, c_in, beat)
+        return _filter_plan(a, c, cut, c_in, beat, rng)
 
     # C's first beat falls on A's beat.
     first = float(c.beats[0]) if len(c.beats) else c_in
@@ -431,17 +474,21 @@ def _effect_plan(a: Track, c: Track) -> dict | None:
     if a_in < a.times[0] + CONTEXT_SEC:
         return None
     if soft:
-        size = BIG_REVERB if drastic else REVERB
+        size = {k: _vary(rng, v) for k, v in (BIG_REVERB if drastic else REVERB).items()}
         strategy = Strategy.BIG_REVERB_OUT if drastic else Strategy.REVERB_OUT
-        effect = {"kind": "reverb", "decay_sec": size["decay_sec"], "level": size["level"]}
+        effect = {"kind": "reverb", "decay_sec": round(size["decay_sec"], 2), "level": round(size["level"], 3),
+                  "pan_path": _pan_path(rng, beat, size["tail_sec"], size["pan_depth"])}
         enter, tail = size["enter_sec"], size["tail_sec"]
     else:
-        size = BIG_ECHO if drastic else ECHO
+        size = {k: _vary(rng, v) for k, v in (BIG_ECHO if drastic else ECHO).items()}
         strategy = Strategy.BIG_ECHO_OUT if drastic else Strategy.ECHO_OUT
-        effect = {"kind": "echo", "repeats": size["repeats"], "feedback": size["feedback"],
+        repeats = int(np.ceil(size["tail_beats"] / size["delay_beats"]))
+        effect = {"kind": "echo", "repeats": repeats, "pans": _pan_sides(rng, repeats, size["pan_depth"]),
+                  "feedback": round(size["feedback"], 3), "level": round(size["level"], 3),
                   "delay_sec": round(size["delay_beats"] * beat, 4), "source_sec": round(beat, 4)}
         enter, tail = size["enter_beats"] * beat, size["tail_beats"] * beat
-    effect |= {"cut_sec": round(cut, 4), "drastic": drastic}
+    effect |= {"cut_sec": round(cut, 4), "drastic": drastic,
+               "width": round(_vary(rng, BIG_WIDTH if drastic else WIDTH), 3)}
     enter -= (first - c_in + enter) % beat if first - c_in < 8 else 0.0
     delay = lead + max(enter, 0.0)
     length = lead + tail
@@ -455,13 +502,15 @@ def _effect_plan(a: Track, c: Track) -> dict | None:
                       {"effect": effect}, {band: list(flat) for band in BAND_GROUPS}, none, none, delay)
 
 
-def _filter_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> dict | None:
-    length = FILTER_BEATS * beat
+def _filter_plan(a: Track, c: Track, cut: float, c_in: float, beat: float,
+                 rng: np.random.Generator) -> dict | None:
+    beats = _vary(rng, FILTER_BEATS)
+    length = beats * beat
     a_in = cut - length
     if a_in < a.times[0] + CONTEXT_SEC or c_in + length + C_END_MARGIN_SEC > c.duration:
         return None
     kf = lambda t, ad, cd: _keyframe(t, ad, cd, a_in, c_in, 1.0)
-    swap = length * FILTER_BASS_SWAP
+    swap = length * _vary(rng, FILTER_BASS_SWAP)
     bands = {
         "low": [kf(0, 0, MUTE_DB), kf(swap - beat / 2, 0, MUTE_DB), kf(swap + beat / 2, MUTE_DB, 0),
                 kf(length, MUTE_DB, 0)],
@@ -469,8 +518,9 @@ def _filter_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> di
         "high": _two_fades(kf, (length * 0.6, length), (0, beat * 2), length),
     }
     none = {"source": "none", "strength": 0.0}
-    effect = {"kind": "filter", "cut_sec": round(cut, 4), "open_sec": round(length * 0.7, 3), "drastic": False}
-    return _hold_plan(Strategy.FILTER_SWEEP, a, c, a_in, c_in, 1.0, False, length, FILTER_BEATS,
+    effect = {"kind": "filter", "cut_sec": round(cut, 4), "open_sec": round(length * 0.7, 3), "drastic": False,
+              "width": round(_vary(rng, WIDTH), 3)}
+    return _hold_plan(Strategy.FILTER_SWEEP, a, c, a_in, c_in, 1.0, False, length, beats,
                       {"effect": effect}, bands, none, none)
 
 
@@ -478,7 +528,9 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     """The plan for a transition clip: a special strategy where the songs allow
     one, else plan_mix. A held A plays past its own audio (see a.hold)."""
     a, c = Track(map_a), Track(map_c)
-    plan = _pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c)
+    hold_beats = _vary(_variation(a, c), list(HOLD_BEATS_CHOICES))
+    plan = (_pad_plan(a, c) or _groove_plan(a, c, attack_a, attack_c, hold_beats)
+            or _groove_plan(a, c, attack_a, attack_c, HOLD_BEATS))
     if plan:
         return plan
     try:

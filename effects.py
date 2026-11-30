@@ -9,6 +9,8 @@ WIDE_CROSSOVER_HZ = 250.0
 SWEEP_CUTOFFS_HZ = np.geomspace(60.0, 6000.0, 9)
 REVERB_PREDELAY_SEC = 0.02
 REVERB_SEED = 7
+REVERB_SEND_CURVE = 3.0
+REVERB_DRY_FADE_SEC = 0.25
 
 
 def _highpass(x: np.ndarray, hz: float, sr: int) -> np.ndarray:
@@ -41,9 +43,9 @@ def widen(x: np.ndarray, sr: int, amount: np.ndarray) -> np.ndarray:
 
 
 def echo_tail(source: np.ndarray, sr: int, delay_sec: float, feedback: float, repeats: int, length: int,
-              drastic: bool, loudness: float) -> np.ndarray:
-    """`source` (at least near `loudness`) repeated every delay_sec, each time quieter, thinner and darker and
-    swinging between the sides; a drastic one also gets slightly saturated."""
+              drastic: bool, loudness: float, pans: list[float]) -> np.ndarray:
+    """`source` (at least near `loudness`) repeated every delay_sec, each time quieter, thinner and darker, at
+    its own place in `pans` (-1 left to 1 right); a drastic one also gets slightly saturated."""
     out = np.zeros((length, 2))
     sound = _edges(_highpass(source, 120.0, sr), sr)
     level = max(_rms(sound), 0.6 * loudness)
@@ -56,7 +58,7 @@ def echo_tail(source: np.ndarray, sr: int, delay_sec: float, feedback: float, re
             drive = 0.35 / max(float(np.abs(sound).max()), 1e-6) * (1 + 0.15 * n)
             sound = np.tanh(sound * drive) / drive
         sound *= level * feedback ** n / _rms(sound)
-        pan = 0.0 if n == 0 else (0.75 if drastic else 0.5) * (1 if n % 2 else -1)
+        pan = pans[n]
         left, right = np.cos((pan + 1) * np.pi / 4), np.sin((pan + 1) * np.pi / 4)
         piece = _edges(sound, sr)[:length - at]
         mono = piece.mean(axis=1, keepdims=True)
@@ -65,22 +67,43 @@ def echo_tail(source: np.ndarray, sr: int, delay_sec: float, feedback: float, re
     return _fade_end(out, sr)
 
 
-def reverb_tail(source: np.ndarray, sr: int, decay_sec: float, level: float, length: int) -> np.ndarray:
-    """The reverb that rings after `source` stops; `level` is its starting loudness
-    relative to the source. The impulse is wide decaying noise that gets darker."""
+def reverb_send(a: np.ndarray, sr: int, start: int, cut: int, effect: dict, length: int) -> np.ndarray:
+    """The reverb of A from `start` on, for `length` samples. It is fed more and
+    more up to the cut (mostly by the last second), so it grows under A instead of
+    starting at the cut. `level` is its loudness at the cut relative to A; the
+    impulse is wide decaying noise that gets darker."""
+    decay = effect["decay_sec"]
     rng = np.random.default_rng(REVERB_SEED)
-    n = int(decay_sec * sr)
+    n = int(decay * sr)
     t = np.arange(n) / sr
     noise = rng.standard_normal((n, 2))
-    bright = noise * np.exp(-6.9 * t / (decay_sec * 0.45))[:, None]
-    dark = _lowpass(noise, 1800.0, sr) * 2.0 * np.exp(-6.9 * t / decay_sec)[:, None]
+    bright = noise * np.exp(-6.9 * t / (decay * 0.45))[:, None]
+    dark = _lowpass(noise, 1800.0, sr) * 2.0 * np.exp(-6.9 * t / decay)[:, None]
     impulse = np.concatenate([np.zeros((int(REVERB_PREDELAY_SEC * sr), 2)), bright * 0.5 + dark])
     impulse = _highpass(impulse, 220.0, sr)
-    wet = signal.fftconvolve(_highpass(source, 180.0, sr), impulse, axes=0)[len(source):]
+
+    source = a[start:cut] * (np.linspace(0, 1, cut - start) ** REVERB_SEND_CURVE)[:, None]
+    wet = signal.fftconvolve(_highpass(source, 180.0, sr), impulse, axes=0)[:length]
     out = np.zeros((length, 2))
-    out[:min(length, len(wet))] = wet[:length]
-    start = out[:int(0.4 * sr)]
-    return _fade_end(out * level * _rms(source[-int(2 * sr):]) / _rms(start), sr)
+    out[:len(wet)] = wet
+    at = cut - start
+    out *= effect["level"] * _rms(a[cut - int(2 * sr):cut]) / _rms(out[at:at + int(0.4 * sr)])
+    return _fade_end(auto_pan(out, sr, effect["pan_path"], at), sr)
+
+
+def auto_pan(x: np.ndarray, sr: int, path: list[list[float]], at: int) -> np.ndarray:
+    """Move x along `path`, [seconds from `at`, side] points with side from -1
+    (left) to 1 (right), smoothly. Centered before `at`; power changes by 2-3 dB at most."""
+    t = (np.arange(len(x)) - at) / sr
+    times, sides = np.array(path).T
+    k = np.clip(np.searchsorted(times, t, side="right") - 1, 0, len(times) - 2)
+    f = np.clip((t - times[k]) / (times[k + 1] - times[k]), 0, 1)
+    side = sides[k] + (sides[k + 1] - sides[k]) * f * f * (3 - 2 * f)
+    mono = x.mean(axis=1, keepdims=True) * np.sqrt(2)
+    amount = np.abs(side)[:, None]
+    body = x * np.sqrt(1 - amount) + mono * np.sqrt(amount)
+    gain = np.stack([np.cos((side + 1) * np.pi / 4), np.sin((side + 1) * np.pi / 4)], axis=1) * np.sqrt(2)
+    return body * gain
 
 
 def _fade_end(x: np.ndarray, sr: int) -> np.ndarray:
@@ -116,20 +139,18 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
     if kind == "filter":
         n = cut - start
         out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** 0.8, "high")
-        out[start:cut] = widen(out[start:cut], sr, np.linspace(0, 0.8, n))
+        out[start:cut] = widen(out[start:cut], sr, np.linspace(0, effect["width"], n))
         return out
 
     n = cut - start
-    out[start:cut] = widen(a[start:cut], sr, np.linspace(0, 1, n) ** 2 * (1.0 if drastic else 0.6))
-    edge = min(int(EDGE_SEC * sr), n)
+    out[start:cut] = widen(a[start:cut], sr, np.linspace(0, 1, n) ** 2 * effect["width"])
+    edge = min(int((REVERB_DRY_FADE_SEC if kind == "reverb" else EDGE_SEC) * sr), n)
     out[cut - edge:cut] *= np.linspace(1, 0, edge)[:, None]
     room = total - cut
     if kind == "echo":
         source = a[cut - int(round(effect["source_sec"] * sr)):cut]
         out[cut:] += echo_tail(source, sr, effect["delay_sec"], effect["feedback"], effect["repeats"], room, drastic,
-                               _rms(a[start:cut]))
+                               _rms(a[start:cut]), effect["pans"]) * effect["level"]
     else:
-        source = a[max(start, cut - int(3 * sr)):cut]
-        tail = reverb_tail(source, sr, effect["decay_sec"], effect["level"], room)
-        out[cut:] += tail
+        out[start:] += reverb_send(a, sr, start, cut, effect, total - start)
     return out
