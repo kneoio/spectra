@@ -6,12 +6,14 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
-from mixer import GRID_SOURCES, camelot, plan_mix, plan_transition
+from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
+from strategies import plan_transition
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
@@ -262,12 +264,15 @@ def _check_plan(plan_json: str) -> dict:
         a_start, a_stop = float(plan["a"]["mix_start_sec"]), float(plan["a"]["stop_sec"])
         c_start = float(plan["c"]["start_from_sec"])
         float(plan["c"].get("gain_db", 0.0))
-        for key in ("hold", "effect"):  # only the planner may make A play past its own audio
-            plan["a"].pop(key, None)
-        plan["c"].pop("delay_sec", None)
+        # Only the planner may make A play past its own audio or C come in late; a
+        # plan without them is no longer that strategy.
+        dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["c"].pop("delay_sec", None)]
+        if any(dropped):
+            plan.pop("strategy", None)
+            plan.pop("strategy_name", None)
         tempo = plan["tempo"]
         automation = plan["automation"]
-    except (ValueError, TypeError, KeyError) as e:
+    except (ValueError, TypeError, KeyError, AttributeError) as e:
         raise ValueError(f"invalid plan: {e}") from e
     if not 0 <= a_start < a_stop:
         raise ValueError("invalid plan: need 0 <= a.mix_start_sec < a.stop_sec")
@@ -385,19 +390,23 @@ async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
     return path_a, path_c
 
 
-def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None,
-              seconds: float, grid: str, transition_only: bool = False) -> dict:
+def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
+              grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None) -> dict:
     """The plan to render: the user's plan as given, else a fresh one on the
-    analysis's maps or on new maps of the two files. Only transition clips may
-    use the special strategies of plan_transition."""
+    analysis's maps or on new maps of the two files. Only with use_strategies
+    (transition clips of /mix) may it use the special strategies of
+    plan_transition. `progress` is told each step's name as it begins."""
     if plan is not None:
         return plan
     if analysis:
         map_a, map_c = analysis.map_a, analysis.map_c
     else:
+        progress("Analyzing outgoing track's tail")
         map_a = spectral_map(path_a, "tail", seconds)
+        progress("Analyzing incoming track's head")
         map_c = spectral_map(path_c, "head", seconds)
-    if transition_only:
+    progress("Planning the crossfade")
+    if use_strategies:
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid)
@@ -549,29 +558,18 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
     try:
         fd, tmp_out = tempfile.mkstemp(suffix=f".{fmt}")
         os.close(fd)
+        loop = asyncio.get_running_loop()
+
+        def progress(name: str) -> None:
+            asyncio.run_coroutine_threadsafe(_emit(job, job_id, name, "PROCESSING"), loop)
+
         if tmp_b:
-            loop = asyncio.get_running_loop()
-
-            def progress(name: str) -> None:
-                asyncio.run_coroutine_threadsafe(_emit(job, job_id, name, "PROCESSING"), loop)
-
             job.plan = await run_in_threadpool(
                 render_chain, tmp_a, tmp_b, tmp_c, tmp_out, head_sec, tail_sec, progress, fmt)
         else:
-            if user_plan is not None:
-                job.plan = user_plan
-            elif analysis:
-                await _emit(job, job_id, "Planning the crossfade", "PROCESSING")
-                plan = await run_in_threadpool(plan_mix, analysis.map_a, analysis.map_c, grid)
-                job.plan = _absolutize_plan(plan, analysis.map_a["segment_offset_sec"])
-            else:
-                await _emit(job, job_id, "Analyzing outgoing track's tail", "PROCESSING")
-                map_a = await run_in_threadpool(spectral_map, tmp_a, "tail", seconds)
-                await _emit(job, job_id, "Analyzing incoming track's head", "PROCESSING")
-                map_c = await run_in_threadpool(spectral_map, tmp_c, "head", seconds)
-                await _emit(job, job_id, "Planning the crossfade", "PROCESSING")
-                plan = await run_in_threadpool(plan_mix, map_a, map_c, grid)
-                job.plan = _absolutize_plan(plan, map_a["segment_offset_sec"])
+            # Jobs are Mixdeck's: always the classic plan, never the special strategies.
+            job.plan = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid, False,
+                                               progress)
             if transition_only:
                 job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")

@@ -4,6 +4,8 @@ and filter sweep. Every effect starts from the untouched signal."""
 import numpy as np
 from scipy import signal
 
+from dsp import highpass, lowpass, rms
+
 EDGE_SEC = 0.008
 WIDE_CROSSOVER_HZ = 250.0
 SWEEP_CUTOFFS_HZ = np.geomspace(60.0, 6000.0, 9)
@@ -11,18 +13,6 @@ REVERB_PREDELAY_SEC = 0.02
 REVERB_SEED = 7
 REVERB_SEND_CURVE = 3.0
 REVERB_DRY_FADE_SEC = 0.25
-
-
-def _highpass(x: np.ndarray, hz: float, sr: int) -> np.ndarray:
-    return signal.sosfilt(signal.butter(2, hz, "high", fs=sr, output="sos"), x, axis=0)
-
-
-def _lowpass(x: np.ndarray, hz: float, sr: int) -> np.ndarray:
-    return signal.sosfilt(signal.butter(2, hz, "low", fs=sr, output="sos"), x, axis=0)
-
-
-def _rms(x: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(x ** 2))) + 1e-9
 
 
 def _edges(x: np.ndarray, sr: int) -> np.ndarray:
@@ -44,20 +34,21 @@ def widen(x: np.ndarray, sr: int, amount: np.ndarray) -> np.ndarray:
 
 def echo_tail(source: np.ndarray, sr: int, delay_sec: float, feedback: float, repeats: int, length: int,
               drastic: bool, loudness: float, pans: list[float]) -> np.ndarray:
-    """`source` (at least near `loudness`) repeated every delay_sec, each time quieter, thinner and darker, at
-    its own place in `pans` (-1 left to 1 right); a drastic one also gets slightly saturated."""
+    """`source` (at least near `loudness`) repeated every delay_sec, each time
+    quieter, thinner and darker, at its own place in `pans` (-1 left to 1 right);
+    a drastic one also gets slightly saturated."""
     out = np.zeros((length, 2))
-    sound = _edges(_highpass(source, 120.0, sr), sr)
-    level = max(_rms(sound), 0.6 * loudness)
+    sound = _edges(highpass(source, 120.0, sr), sr)
+    level = max(rms(sound), 0.6 * loudness)
     for n in range(repeats):
         at = int(round(n * delay_sec * sr))
         if at >= length:
             break
-        sound = _lowpass(_highpass(sound, 160.0 if drastic else 220.0, sr), 9000.0 if drastic else 7000.0, sr)
+        sound = lowpass(highpass(sound, 160.0 if drastic else 220.0, sr), 9000.0 if drastic else 7000.0, sr)
         if drastic:
             drive = 0.35 / max(float(np.abs(sound).max()), 1e-6) * (1 + 0.15 * n)
             sound = np.tanh(sound * drive) / drive
-        sound *= level * feedback ** n / _rms(sound)
+        sound *= level * feedback ** n / rms(sound)
         pan = pans[n]
         left, right = np.cos((pan + 1) * np.pi / 4), np.sin((pan + 1) * np.pi / 4)
         piece = _edges(sound, sr)[:length - at]
@@ -78,22 +69,23 @@ def reverb_send(a: np.ndarray, sr: int, start: int, cut: int, effect: dict, leng
     t = np.arange(n) / sr
     noise = rng.standard_normal((n, 2))
     bright = noise * np.exp(-6.9 * t / (decay * 0.45))[:, None]
-    dark = _lowpass(noise, 1800.0, sr) * 2.0 * np.exp(-6.9 * t / decay)[:, None]
+    dark = lowpass(noise, 1800.0, sr) * 2.0 * np.exp(-6.9 * t / decay)[:, None]
     impulse = np.concatenate([np.zeros((int(REVERB_PREDELAY_SEC * sr), 2)), bright * 0.5 + dark])
-    impulse = _highpass(impulse, 220.0, sr)
+    impulse = highpass(impulse, 220.0, sr)
 
     source = a[start:cut] * (np.linspace(0, 1, cut - start) ** REVERB_SEND_CURVE)[:, None]
-    wet = signal.fftconvolve(_highpass(source, 180.0, sr), impulse, axes=0)[:length]
+    wet = signal.fftconvolve(highpass(source, 180.0, sr), impulse, axes=0)[:length]
     out = np.zeros((length, 2))
     out[:len(wet)] = wet
     at = cut - start
-    out *= effect["level"] * _rms(a[cut - int(2 * sr):cut]) / _rms(out[at:at + int(0.4 * sr)])
+    out *= effect["level"] * rms(a[cut - int(2 * sr):cut]) / rms(out[at:at + int(0.4 * sr)])
     return _fade_end(auto_pan(out, sr, effect["pan_path"], at), sr)
 
 
 def auto_pan(x: np.ndarray, sr: int, path: list[list[float]], at: int) -> np.ndarray:
     """Move x along `path`, [seconds from `at`, side] points with side from -1
-    (left) to 1 (right), smoothly. Centered before `at`; power changes by 2-3 dB at most."""
+    (left) to 1 (right), smoothly. Centered before `at`; power changes by 2-3 dB
+    at most."""
     t = (np.arange(len(x)) - at) / sr
     times, sides = np.array(path).T
     k = np.clip(np.searchsorted(times, t, side="right") - 1, 0, len(times) - 2)
@@ -150,7 +142,7 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
     if kind == "echo":
         source = a[cut - int(round(effect["source_sec"] * sr)):cut]
         out[cut:] += echo_tail(source, sr, effect["delay_sec"], effect["feedback"], effect["repeats"], room, drastic,
-                               _rms(a[start:cut]), effect["pans"]) * effect["level"]
+                               rms(a[start:cut]), effect["pans"]) * effect["level"]
     else:
         out[start:] += reverb_send(a, sr, start, cut, effect, total - start)
     return out
