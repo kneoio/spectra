@@ -14,13 +14,14 @@ from chain import HEAD_SEC, TAIL_SEC, render_chain
 from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
 from strategies import plan_transition
+from taste import Taste
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from analysis import analyze, get_model_bundle, is_music, beat_attacks, spectral_map, vocal_segments
+from analysis import analyze, get_model_bundle, is_music, beat_attacks, edge_listen, spectral_map
 from transition import transition_report
 from db import get_original_file_key, save_analysis
 from models_setup import ensure_models
@@ -74,6 +75,8 @@ class MixAnalysis:
     grid: str
     vocals_a: list[dict] | None = None
     vocals_c: list[dict] | None = None
+    music_a: dict | None = None
+    music_c: dict | None = None
     last_used: float = field(default_factory=time.monotonic)
 
 
@@ -254,6 +257,8 @@ def _absolutize_plan(plan: dict, a_offset_sec: float) -> dict:
             hold[key] = round(hold[key] + a_offset_sec, 4)
     if "effect" in plan["a"]:
         plan["a"]["effect"]["cut_sec"] = round(plan["a"]["effect"]["cut_sec"] + a_offset_sec, 4)
+    if "ramp" in plan["a"]:
+        plan["a"]["ramp"]["from_sec"] = round(plan["a"]["ramp"]["from_sec"] + a_offset_sec, 4)
     return plan
 
 
@@ -266,9 +271,10 @@ def _check_plan(plan_json: str) -> dict:
         a_start, a_stop = float(plan["a"]["mix_start_sec"]), float(plan["a"]["stop_sec"])
         c_start = float(plan["c"]["start_from_sec"])
         float(plan["c"].get("gain_db", 0.0))
-        # Only the planner may make A play past its own audio or C come in late; a
-        # plan without them is no longer that strategy.
-        dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["c"].pop("delay_sec", None)]
+        # Only the planner may make A play past its own audio, change A's tempo or
+        # make C come in late; a plan without them is no longer that strategy.
+        dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["a"].pop("ramp", None),
+                   plan["c"].pop("delay_sec", None)]
         if any(dropped):
             plan.pop("strategy", None)
             plan.pop("strategy_name", None)
@@ -330,7 +336,7 @@ def _plan_summary(plan: dict) -> str:
     return (f"{plan.get('strategy')}, a {a.get('bpm')} bpm {a.get('key')} at {a.get('mix_start_sec')}s, "
             f"c {c.get('bpm')} bpm {c.get('key')} from {c.get('start_from_sec')}s, "
             f"overlap {plan.get('overlap_sec')}s, on bars {plan.get('on_bars')}, "
-            f"keys fit {plan.get('key_compatible')}, score {plan.get('score')}")
+            f"keys fit {plan.get('key_compatible')}, score {plan.get('score')}, music {plan.get('music')}")
 
 
 def _mix_headers(plan: dict) -> dict:
@@ -393,14 +399,16 @@ async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
     return path_a, path_c
 
 
-def _vocals(path_a: str, path_c: str, seconds: float) -> tuple[list[dict] | None, list[dict] | None]:
-    """Vocal segments of A's tail and C's head, or (None, None) if they cannot be
-    found: the plan is then made without them."""
+def _listen(path_a: str, path_c: str, seconds: float) -> tuple[dict, dict]:
+    """What the AI models hear in A's tail and C's head (analysis.edge_listen:
+    vocals and music), or {"vocals": None, "music": None} for both if they
+    cannot: the plan is then made without them."""
     try:
-        return vocal_segments(path_a, "tail", seconds), vocal_segments(path_c, "head", seconds)
+        return edge_listen(path_a, "tail", seconds), edge_listen(path_c, "head", seconds)
     except Exception as e:
-        logger.warning("Vocal detection failed, planning without vocals: %s", e)
-        return None, None
+        logger.warning("Listening failed, planning without vocals and music: %s", e)
+        unknown = {"vocals": None, "music": None}
+        return unknown, dict(unknown)
 
 
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
@@ -408,7 +416,8 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
-    plan_transition. `progress` is told each step's name as it begins."""
+    plan_transition. `progress` is told each step's name as it begins, and with
+    use_strategies what the AI models heard and how the choice of strategy goes."""
     if plan is not None:
         return plan
     if analysis:
@@ -418,15 +427,24 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         map_a = spectral_map(path_a, "tail", seconds)
         progress("Analyzing incoming track's head")
         map_c = spectral_map(path_c, "head", seconds)
-    progress("Planning the crossfade")
     if analysis and analysis.vocals_a is not None:
         vocals_a, vocals_c = analysis.vocals_a, analysis.vocals_c
+        music_a, music_c = analysis.music_a, analysis.music_c
     else:
-        vocals_a, vocals_c = _vocals(path_a, path_c, seconds)
+        progress("AI is listening to the songs")
+        heard_a, heard_c = _listen(path_a, path_c, seconds)
+        vocals_a, vocals_c = heard_a["vocals"], heard_c["vocals"]
+        music_a, music_c = heard_a["music"], heard_c["music"]
+    heard = Taste(music_a, music_c).heard()
+    if use_strategies and heard:
+        progress(f"AI heard {heard}")
+    progress("Planning the crossfade")
     if use_strategies:
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
-        plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c)
+        progress("AI is choosing the mix")
+        plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
+                               note=progress)
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c)
     return _absolutize_plan(plan, map_a["segment_offset_sec"])
@@ -451,8 +469,9 @@ async def analyze_mix(
         path_c = await _save_upload(file_c)
         map_a = await run_in_threadpool(spectral_map, path_a, "tail", seconds)
         map_c = await run_in_threadpool(spectral_map, path_c, "head", seconds)
-        vocals_a = await run_in_threadpool(vocal_segments, path_a, "tail", seconds)
-        vocals_c = await run_in_threadpool(vocal_segments, path_c, "head", seconds)
+        heard_a = await run_in_threadpool(edge_listen, path_a, "tail", seconds)
+        heard_c = await run_in_threadpool(edge_listen, path_c, "head", seconds)
+        vocals_a, vocals_c = heard_a["vocals"], heard_c["vocals"]
         report = transition_report(map_a, map_c, vocals_a, vocals_c, grid)
         plan = _absolutize_plan(plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c),
                                 map_a["segment_offset_sec"])
@@ -468,7 +487,8 @@ async def analyze_mix(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
     analysis_id = uuid.uuid4().hex
-    _mix_analyses[analysis_id] = MixAnalysis(path_a, path_c, map_a, map_c, grid, vocals_a, vocals_c)
+    _mix_analyses[analysis_id] = MixAnalysis(path_a, path_c, map_a, map_c, grid, vocals_a, vocals_c,
+                                             heard_a["music"], heard_c["music"])
     return {"analysis_id": analysis_id, "expires_in_sec": MIX_ANALYSIS_TTL_SECONDS,
             **report, "suggested_plan": plan}
 
@@ -522,7 +542,8 @@ async def mix_tracks(
         if tmp_b:
             mix_plan = await run_in_threadpool(render_chain, path_a, tmp_b, path_c, tmp_out, head_sec, tail_sec, None, format)
         else:
-            mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid, transition_only)
+            mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid,
+                                               transition_only, lambda step: logger.info("Mix [%s] %s", ref, step))
             logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
@@ -571,7 +592,8 @@ async def _emit(job: MixJob, job_id: str, name: str, status: str, error_message:
 async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: list[str], seconds: float,
                        keylock: bool, head_sec: float, tail_sec: float, fmt: str, grid: str,
                        analysis: MixAnalysis | None, user_plan: dict | None, owned: list[str],
-                       transition_only: bool = False, a_offset_sec: float = 0.0, c_offset_sec: float = 0.0) -> None:
+                       transition_only: bool = False, a_offset_sec: float = 0.0, c_offset_sec: float = 0.0,
+                       use_strategies: bool = False) -> None:
     tmp_out = None
     try:
         fd, tmp_out = tempfile.mkstemp(suffix=f".{fmt}")
@@ -585,9 +607,9 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
             job.plan = await run_in_threadpool(
                 render_chain, tmp_a, tmp_b, tmp_c, tmp_out, head_sec, tail_sec, progress, fmt)
         else:
-            # Jobs are Mixdeck's: always the classic plan, never the special strategies.
-            job.plan = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid, False,
-                                               progress)
+            # Mixdeck's jobs get the classic plan; the special strategies only when asked for.
+            job.plan = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
+                                               use_strategies, progress)
             if transition_only:
                 job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")
@@ -629,10 +651,15 @@ async def create_mix_job(
     transition_only: bool = Form(False, description="return only the transition clip (plan.transition) instead of the whole A->C mix; ignored with files_b"),
     a_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_a excerpt starts"),
     c_offset_sec: float = Form(0.0, description="with transition_only: position in the full song where the uploaded file_c excerpt starts"),
+    strategies: bool = Form(False, description="with transition_only: plan as /mix does, with the special strategies (holds, tempo ramp, effects, drops) chosen with the AI models, and stream what the AI heard and how it chooses as progress events"),
 ) -> dict:
     """Start a /mix run in the background and return a job_id immediately.
     Progress streams from GET /mix/jobs/{job_id}/events (SSE); the finished
-    mix (Ogg Opus by default) is fetched from GET /mix/jobs/{job_id}/result."""
+    mix (Ogg Opus by default) is fetched from GET /mix/jobs/{job_id}/result.
+    With transition_only and strategies the events include the AI's choice of
+    strategy, e.g. "AI heard Deep House into Techno: both danceable, they sound
+    alike", "AI weighs the endings: Echo 58%, Filter Sweep 21%, ...", "AI chose
+    Echo Out"."""
     analysis = _get_analysis(analysis_id) if analysis_id else None
     grid = grid or (analysis.grid if analysis else DEFAULT_MIX_GRID)
     owned: list[str] = []
@@ -661,7 +688,8 @@ async def create_mix_job(
     _mix_jobs[job_id] = job
     task = asyncio.create_task(
         _run_mix_job(job, job_id, tmp_a, tmp_c, tmp_b, seconds, keylock, head_sec, tail_sec, format, grid,
-                     analysis, user_plan, owned, transition_only, a_offset_sec, c_offset_sec))
+                     analysis, user_plan, owned, transition_only, a_offset_sec, c_offset_sec,
+                     transition_only and strategies))
     _mix_tasks.add(task)
     task.add_done_callback(_mix_tasks.discard)
     return {"job_id": job_id}

@@ -63,6 +63,10 @@ class Strategy(StrEnum):
     REVERB_OUT = "reverb_out"
     BIG_REVERB_OUT = "big_reverb_out"
     FILTER_SWEEP = "filter_sweep"
+    TAPE_STOP = "tape_stop"
+    BEAT_ROLL = "beat_roll"
+    NOISE_RISER = "noise_riser"
+    TEMPO_RAMP = "tempo_ramp"
 
     @property
     def label(self) -> str:

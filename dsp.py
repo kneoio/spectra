@@ -46,5 +46,17 @@ def lowpass(x: np.ndarray, hz: float, sr: int) -> np.ndarray:
     return signal.sosfilt(signal.butter(2, hz, "low", fs=sr, output="sos"), x, axis=0)
 
 
+def ramp_time(x, start: float, length: float, rate: float):
+    """Where time x of a song lands when it plays at 1.0 until `start`, then
+    speeds up (or slows down) evenly to `rate` over `length` seconds of its own,
+    and keeps that rate after."""
+    x = np.asarray(x, dtype=float)
+    u = np.maximum(x - start, 0.0)
+    inside = np.minimum(u, length)
+    k = (rate - 1.0) / length
+    ramped = inside if abs(k) < 1e-12 else np.log1p(k * inside) / k
+    return np.where(x < start, x, start + ramped + np.maximum(u - length, 0.0) / rate)
+
+
 def rms(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(x ** 2))) + 1e-9

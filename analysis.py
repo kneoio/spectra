@@ -62,6 +62,7 @@ EMBEDDING_SR = 16000
 EMBEDDING_PATCH_SEC = 128 * 256 / EMBEDDING_SR
 EMBEDDING_HOP_SEC = 62 * 256 / EMBEDDING_SR
 VOICE_THRESHOLD = 0.5
+EDGE_GENRES = 20
 
 
 def load_labels(model_name: str) -> list[str]:
@@ -392,11 +393,32 @@ def _merge_segments(active: np.ndarray, hop: float, patch: float, limit: float) 
 def vocal_segments(path: str, segment: str, seconds: float) -> list[dict]:
     """Where vocals are in the head/tail segment (segment-relative seconds), from
     the voice/instrumental head on Discogs-EffNet embeddings, ~1 s resolution."""
+    return edge_listen(path, segment, seconds)["vocals"]
+
+
+def edge_listen(path: str, segment: str, seconds: float) -> dict:
+    """What the Discogs-EffNet models hear in the head/tail segment, from one
+    pass of the embedding model: "vocals" (as vocal_segments) and "music": the
+    segment's EDGE_GENRES most likely genres (label: score), its moods, its
+    danceability and its mean embedding (how it sounds, to compare songs by)."""
     models = get_model_bundle()
     audio, _ = _load_mono(path, sample_rate=EMBEDDING_SR)
     seg = _segment_audio(audio, segment, seconds, EMBEDDING_SR)
-    probs = models.voice_model(models.embedding_model(seg))[:, models.voice_labels.index("voice")]
-    return _merge_segments(probs >= VOICE_THRESHOLD, EMBEDDING_HOP_SEC, EMBEDDING_PATCH_SEC, len(seg) / EMBEDDING_SR)
+    embeddings = models.embedding_model(seg)
+    probs = models.voice_model(embeddings)[:, models.voice_labels.index("voice")]
+    vocals = _merge_segments(probs >= VOICE_THRESHOLD, EMBEDDING_HOP_SEC, EMBEDDING_PATCH_SEC, len(seg) / EMBEDDING_SR)
+    genres = np.mean(models.genre_model(embeddings), axis=0)
+    top = np.argsort(genres)[::-1][:EDGE_GENRES]
+    moods = {name: round(float(np.mean(model(embeddings), axis=0)[models.mood_labels[name].index(name)]), 3)
+             for name, model in models.mood_models.items()}
+    dance = np.mean(models.dance_model(embeddings), axis=0)[models.dance_labels.index("danceable")]
+    music = {
+        "genres": {models.genre_labels[i]: round(float(genres[i]), 4) for i in top},
+        "moods": moods,
+        "danceability": round(float(dance), 3),
+        "embedding": np.mean(embeddings, axis=0).astype(float).round(4).tolist(),
+    }
+    return {"vocals": vocals, "music": music}
 
 
 def is_music(result: dict) -> bool:

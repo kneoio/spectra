@@ -1,10 +1,10 @@
-"""Effects that end the outgoing song where it cannot be blended well: echo, reverb
-and filter sweep. Every effect starts from the untouched signal."""
+"""Effects that end the outgoing song where it cannot be blended well: echo, reverb,
+filter sweep, and the drops into C: tape stop, beat roll and noise riser. Every effect starts from the untouched signal."""
 
 import numpy as np
 from scipy import signal
 
-from dsp import highpass, lowpass, rms
+from dsp import highpass, lowpass, pad_or_trim, rms
 
 EDGE_SEC = 0.008
 WIDE_CROSSOVER_HZ = 250.0
@@ -13,6 +13,19 @@ REVERB_PREDELAY_SEC = 0.02
 REVERB_SEED = 7
 REVERB_SEND_CURVE = 3.0
 REVERB_DRY_FADE_SEC = 0.25
+# A tape stop fades out over this last share of its brake.
+BRAKE_FADE_SHARE = 0.35
+# Beat roll: each repeat fades in and out this fast; A is highpassed up to this
+# far (see sweep) and turned up this much by the end.
+ROLL_EDGE_SEC = 0.003
+ROLL_SWEEP = 0.55
+ROLL_GAIN = 1.15
+# Noise riser: the same noise every time; A is highpassed up to this far under
+# it; after the peak it falls away over this many beats.
+RISER_SEED = 11
+RISER_A_SWEEP = 0.4
+RISER_TAIL_BEATS = 2
+RISER_PEAK_SEC = 0.25
 
 
 def _edges(x: np.ndarray, sr: int) -> np.ndarray:
@@ -104,6 +117,61 @@ def _fade_end(x: np.ndarray, sr: int) -> np.ndarray:
     return x
 
 
+def tape_stop(a: np.ndarray, sr: int, at: int, brake_sec: float) -> np.ndarray:
+    """A from sample `at`, slowing down evenly from its own speed to a halt over
+    brake_sec, pitch falling with it, like a turntable switched off."""
+    n = int(round(brake_sec * sr))
+    t = np.arange(n) / sr
+    pos = at + sr * (t - t * t / (2 * brake_sec))
+    src = np.arange(len(a))
+    out = np.stack([np.interp(pos, src, a[:, ch]) for ch in range(a.shape[1])], axis=1)
+    fade = int(n * BRAKE_FADE_SHARE)
+    out[n - fade:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade)))[:, None]
+    return out
+
+
+def beat_roll(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
+    """A from sample `at` for the length of the roll: per [beats, times] of its
+    pattern, the first `beats` beats from `at` played `times` times, so the
+    repeats get shorter and faster; thinning out and a little louder to the end."""
+    beat = effect["beat_sec"]
+    n = int(round(sum(beats * times for beats, times in effect["pattern"]) * beat * sr))
+    out = np.zeros((n, 2))
+    edge = int(ROLL_EDGE_SEC * sr)
+    pos, first = 0.0, True
+    for beats, times in effect["pattern"]:
+        size = int(round(beats * beat * sr))
+        piece = pad_or_trim(a[at:at + size], size).copy()
+        piece[size - edge:] *= np.linspace(1, 0, edge)[:, None]
+        for _ in range(times):
+            chunk = piece.copy()
+            if not first:
+                chunk[:edge] *= np.linspace(0, 1, edge)[:, None]
+            first = False
+            start = int(round(pos * sr))
+            chunk = chunk[:max(0, n - start)]
+            out[start:start + len(chunk)] += chunk
+            pos += beats * beat
+    shape = np.linspace(0, 1, n) ** 1.5
+    return sweep(out, sr, shape * ROLL_SWEEP, "high") * (1 + (ROLL_GAIN - 1) * shape)[:, None]
+
+
+def riser(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
+    """Noise from sample `at`: rising from dark and quiet to bright over
+    rise_sec, peaking at `level` against A there, then falling away dark over
+    RISER_TAIL_BEATS. Kept out of the bass."""
+    n = int(round(effect["rise_sec"] * sr))
+    tail = int(round(RISER_TAIL_BEATS * effect["beat_sec"] * sr))
+    noise = np.random.default_rng(RISER_SEED).standard_normal((n + tail, 2))
+    t = np.linspace(0, 1, n)
+    rise = sweep(noise[:n], sr, 1 - 0.95 * t ** 0.7, "low") * (t ** 2.5)[:, None]
+    f = np.linspace(0, 1, tail)
+    fall = sweep(noise[n:], sr, 0.05 + 0.85 * f, "low") * np.exp(-5 * f)[:, None]
+    out = highpass(np.concatenate([rise, fall]), 300.0, sr)
+    peak = int(RISER_PEAK_SEC * sr)
+    return out * effect["level"] * rms(a[at:at + n]) / rms(out[n - peak:n])
+
+
 def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str) -> np.ndarray:
     """Moving filter: position 0 is the untouched sound, 1 the strongest filter
     (highpass: bass gone up to 6 kHz; lowpass: only the bottom left)."""
@@ -127,6 +195,26 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
     out = np.zeros((total, 2))
     cut = min(cut, len(a), total)
     out[:cut] = a[:cut]
+
+    if kind == "tape_stop":
+        brake = tape_stop(a, sr, cut, effect["brake_sec"])[:total - cut]
+        out[cut:cut + len(brake)] = brake
+        return out
+
+    if kind == "beat_roll":
+        roll = beat_roll(a, sr, cut, effect)[:total - cut]
+        out[cut:cut + len(roll)] = roll
+        return out
+
+    if kind == "riser":
+        hit = min(cut + int(round(effect["rise_sec"] * sr)), len(a), total)
+        n = hit - cut
+        out[cut:hit] = sweep(a[cut:hit], sr, np.linspace(0, 1, n) ** 1.5 * RISER_A_SWEEP, "high")
+        edge = min(int(EDGE_SEC * sr), n)
+        out[hit - edge:hit] *= np.linspace(1, 0, edge)[:, None]
+        noise = riser(a, sr, cut, effect)[:total - cut]
+        out[cut:cut + len(noise)] += noise
+        return out
 
     if kind == "filter":
         n = cut - start

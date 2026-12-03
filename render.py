@@ -17,7 +17,7 @@ import pyrubberband as pyrb
 import soundfile as sf
 from scipy import ndimage, signal
 
-from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim
+from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim, ramp_time
 from effects import end_with_effect, sweep
 from holds import held_a
 
@@ -31,6 +31,11 @@ LIMITER_WINDOW_SEC = 0.02
 RAMP_SUBSEGMENTS = 8
 JOIN_SEC = 0.02
 ORIGINAL_TAIL_SEC = 0.25
+# A's tempo ramp: stretched from this much before it (so the stretch is settled
+# when it starts), on a time map with this many points, this much past A's stop.
+RAMP_PRE_SEC = 0.5
+RAMP_MAP_POINTS = 64
+RAMP_MARGIN_SEC = 0.5
 BANDS = ("low", "mid", "high")
 
 
@@ -186,10 +191,41 @@ def build_c_output(c_audio: np.ndarray, sr: int, plan: dict, keylock: bool) -> n
     return warp(c_from_start, sr, segments)
 
 
-def build_a_output(a_audio: np.ndarray, sr: int, plan: dict) -> np.ndarray:
-    """A's audio up to a.stop_sec, held (see holds.py) or ending in an effect (see
-    effects.py) where the plan says so."""
-    hold, effect = plan["a"].get("hold"), plan["a"].get("effect")
+def ramped_a(a_audio: np.ndarray, sr: int, ramp: dict, stop_sec: float, keylock: bool) -> np.ndarray:
+    """A on the mix's timeline up to about stop_sec: as it is up to the ramp's
+    from_sec, then its tempo moving evenly to `rate` over length_sec of A's own
+    time (see dsp.ramp_time), and staying there."""
+    start, length, rate = ramp["from_sec"], ramp["length_sec"], ramp["rate"]
+    ramp_end = float(ramp_time(start + length, start, length, rate))
+    end = min(start + length + max(stop_sec + RAMP_MARGIN_SEC - ramp_end, 0.0) * rate, len(a_audio) / sr)
+    pre = min(RAMP_PRE_SEC, start)
+    s0, s1 = int(round((start - pre) * sr)), int(round(end * sr))
+    source = a_audio[s0:s1]
+    xs = np.unique(np.concatenate([np.linspace(start, min(start + length, end), RAMP_MAP_POINTS), [end]]))
+    at_in = np.concatenate([[0], np.round((xs - start + pre) * sr).astype(int)])
+    at_out = np.concatenate([[0], np.round((ramp_time(xs, start, length, rate) - start + pre) * sr).astype(int)])
+    at_in[-1] = len(source)
+    keep = np.concatenate([[True], np.diff(at_in) > 0])
+    at_in, at_out = at_in[keep], at_out[keep]
+    if keylock:
+        warped = fit_length(pyrb.timemap_stretch(source, sr, list(zip(at_in.tolist(), at_out.tolist()))), at_out[-1])
+    else:
+        pos = np.interp(np.arange(at_out[-1]), at_out, at_in)
+        warped = np.stack([np.interp(pos, np.arange(len(source)), source[:, ch]) for ch in range(source.shape[1])], axis=1)
+    lead = int(round(pre * sr))
+    warped = warped[lead:].copy()
+    join = min(int(JOIN_SEC * sr), len(warped), len(source) - lead)
+    fade = np.linspace(0.0, 1.0, join)[:, None]
+    warped[:join] = source[lead:lead + join] * (1 - fade) + warped[:join] * fade
+    return np.concatenate([a_audio[:s0 + lead], warped])
+
+
+def build_a_output(a_audio: np.ndarray, sr: int, plan: dict, keylock: bool = True) -> np.ndarray:
+    """A's audio up to a.stop_sec, held (see holds.py), ending in an effect (see
+    effects.py) or with its tempo ramped where the plan says so."""
+    hold, effect, ramp = plan["a"].get("hold"), plan["a"].get("effect"), plan["a"].get("ramp")
+    if ramp:
+        a_audio = ramped_a(a_audio, sr, ramp, plan["a"]["stop_sec"], keylock)
     if effect:
         return end_with_effect(a_audio, sr, effect, plan["a"]["mix_start_sec"], plan["a"]["stop_sec"])
     if hold:
@@ -208,7 +244,7 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     sr = RENDER_SR
     automation = plan["automation"]
 
-    a_audio = build_a_output(load_audio(path_a, sr), sr, plan)
+    a_audio = build_a_output(load_audio(path_a, sr), sr, plan, keylock)
     a_mixed = _shaped(a_audio, automation, "a_db", sr, t0=-plan["a"]["mix_start_sec"], left=0.0)
 
     c_audio = load_audio(path_c, sr)
