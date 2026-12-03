@@ -25,6 +25,13 @@ dependencies = [
 panns = [
     "torch",
 ]
+# Stems (stems.py): Demucs separates songs into vocals, drums, bass and the rest.
+# Install with: uv sync --extra stems (the Docker image does).
+stems = [
+    "torch",
+    "torchaudio",
+    "demucs>=4.0.1",
+]
 
 # Prefer CPU wheels for a lighter POC install (override if you have CUDA).
 [[tool.uv.index]]
@@ -34,3 +41,4 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }

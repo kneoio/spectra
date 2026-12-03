@@ -11,9 +11,14 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-# Dependency layer — cached unless the lockfile changes.
+# Dependency layer — cached unless the lockfile changes. The stems extra adds
+# CPU PyTorch and Demucs (stems.py), about 1 GB.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --no-install-project --extra stems
+
+# Demucs' htdemucs weights (~80 MB), baked in so the first stem split needs no download.
+ENV TORCH_HOME=/opt/torch
+RUN /app/.venv/bin/python -c "from demucs.pretrained import get_model; get_model('htdemucs')"
 
 # App source + baked-in TF models (~23 MB). Any missing model is fetched at
 # startup by ensure_models() as a fallback.
