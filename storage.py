@@ -7,6 +7,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 HETZNER_ENDPOINT = os.environ.get("HETZNER_STORAGE_ENDPOINT", "https://hel1.your-objectstorage.com")
+# The environment may give the host alone (as datanest takes it); boto3 needs the scheme.
+if "://" not in HETZNER_ENDPOINT:
+    HETZNER_ENDPOINT = "https://" + HETZNER_ENDPOINT
 HETZNER_BUCKET = os.environ.get("HETZNER_STORAGE_BUCKET", "soundfragments")
 HETZNER_ACCESS_KEY = os.environ.get("HETZNER_STORAGE_ACCESS_KEY")
 HETZNER_SECRET_KEY = os.environ.get("HETZNER_STORAGE_SECRET_KEY")

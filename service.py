@@ -596,7 +596,7 @@ async def mix_tracks(
         _cleanup(*owned, tmp_out)
         raise
     except (ValueError, RuntimeError) as e:
-        logger.warning("Mix [%s] not possible at %.1fs", ref, time.monotonic() - started, exc_info=True)
+        logger.warning("Mix [%s] not possible at %.1fs: %s", ref, time.monotonic() - started, e, exc_info=True)
         _cleanup(*owned, tmp_out)
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
