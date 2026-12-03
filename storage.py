@@ -26,6 +26,10 @@ def get_client():
     return _client
 
 
+def upload_file(path: str, file_key: str, content_type: str) -> None:
+    get_client().upload_file(path, HETZNER_BUCKET, file_key, ExtraArgs={"ContentType": content_type})
+
+
 def download_to_temp(file_key: str) -> str:
     """Download an object from Hetzner storage to a local temp file, return its path.
     Caller is responsible for deleting the file once done with it."""

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from chain import HEAD_SEC, TAIL_SEC, render_chain
 from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
+import stems as stem_store
 from strategies import plan_transition
 from taste import Taste
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -29,6 +30,8 @@ from storage import download_to_temp
 import security
 
 DEFAULT_MIX_SECONDS = 30.0
+# New songs get their stems (stems.py) when analyzed, where torch and demucs are installed.
+STEMS_ON_ANALYZE = os.environ.get("SPECTRA_STEMS_ON_ANALYZE", "1") == "1"
 DEFAULT_MIX_FORMAT = "opus"
 MEDIA_TYPES = {"opus": "audio/ogg", "wav": "audio/wav"}
 MIX_JOB_TTL_SECONDS = 1800
@@ -274,7 +277,7 @@ def _check_plan(plan_json: str) -> dict:
         # Only the planner may make A play past its own audio, change A's tempo or
         # make C come in late; a plan without them is no longer that strategy.
         dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["a"].pop("ramp", None),
-                   plan["c"].pop("delay_sec", None)]
+                   plan["c"].pop("delay_sec", None), plan.pop("stem_automation", None)]
         if any(dropped):
             plan.pop("strategy", None)
             plan.pop("strategy_name", None)
@@ -411,8 +414,21 @@ def _listen(path_a: str, path_c: str, seconds: float) -> tuple[dict, dict]:
         return unknown, dict(unknown)
 
 
+def _stems_for(fragment_a_id: str | None, fragment_c_id: str | None, path_a: str, path_c: str,
+               progress: Callable[[str], None] = lambda name: None) -> dict | None:
+    """A's tail and C's head stems (stems.py) for a transition between two sound
+    fragments: stored, or made now; None where they cannot be had."""
+    if not (fragment_a_id and fragment_c_id and stem_store.available()):
+        return None
+    progress("Getting the songs' stems")
+    found = {"a": stem_store.for_mix(fragment_a_id, path_a, "tail", progress),
+             "c": stem_store.for_mix(fragment_c_id, path_c, "head", progress)}
+    return found if found["a"] and found["c"] else None
+
+
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
-              grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None) -> dict:
+              grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
+              stems: dict | None = None) -> dict:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
@@ -435,6 +451,10 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         heard_a, heard_c = _listen(path_a, path_c, seconds)
         vocals_a, vocals_c = heard_a["vocals"], heard_c["vocals"]
         music_a, music_c = heard_a["music"], heard_c["music"]
+    if stems:
+        # The vocal stems know where the voices are better than the voice model.
+        vocals_a = stems["a"].vocal_segments(map_a["segment_offset_sec"])
+        vocals_c = stems["c"].vocal_segments(map_c.get("segment_offset_sec", 0.0))
     heard = Taste(music_a, music_c).heard()
     if use_strategies and heard:
         progress(f"AI heard {heard}")
@@ -444,7 +464,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
         progress("AI is choosing the mix")
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
-                               note=progress)
+                               note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"])
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c)
     return _absolutize_plan(plan, map_a["segment_offset_sec"])
@@ -542,12 +562,17 @@ async def mix_tracks(
         if tmp_b:
             mix_plan = await run_in_threadpool(render_chain, path_a, tmp_b, path_c, tmp_out, head_sec, tail_sec, None, format)
         else:
+            log_step = lambda step: logger.info("Mix [%s] %s", ref, step)  # noqa: E731
+            stems = None
+            if transition_only and user_plan is None and analysis is None:
+                stems = await run_in_threadpool(_stems_for, fragment_a_id, fragment_c_id, path_a, path_c, log_step)
             mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid,
-                                               transition_only, lambda step: logger.info("Mix [%s] %s", ref, step))
+                                               transition_only, log_step, stems)
             logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
-            await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only)
+            await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only,
+                                    stems)
 
         logger.info("Mix [%s] rendered at %.1fs", ref, time.monotonic() - started)
         headers = _mix_headers(mix_plan)
@@ -593,7 +618,8 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
                        keylock: bool, head_sec: float, tail_sec: float, fmt: str, grid: str,
                        analysis: MixAnalysis | None, user_plan: dict | None, owned: list[str],
                        transition_only: bool = False, a_offset_sec: float = 0.0, c_offset_sec: float = 0.0,
-                       use_strategies: bool = False) -> None:
+                       use_strategies: bool = False, fragment_a_id: str | None = None,
+                       fragment_c_id: str | None = None) -> None:
     tmp_out = None
     try:
         fd, tmp_out = tempfile.mkstemp(suffix=f".{fmt}")
@@ -608,12 +634,15 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
                 render_chain, tmp_a, tmp_b, tmp_c, tmp_out, head_sec, tail_sec, progress, fmt)
         else:
             # Mixdeck's jobs get the classic plan; the special strategies only when asked for.
+            stems = None
+            if use_strategies and user_plan is None and analysis is None:
+                stems = await run_in_threadpool(_stems_for, fragment_a_id, fragment_c_id, tmp_a, tmp_c, progress)
             job.plan = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
-                                               use_strategies, progress)
+                                               use_strategies, progress, stems)
             if transition_only:
                 job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")
-            await run_in_threadpool(render_mix, job.plan, tmp_a, tmp_c, tmp_out, keylock, fmt, transition_only)
+            await run_in_threadpool(render_mix, job.plan, tmp_a, tmp_c, tmp_out, keylock, fmt, transition_only, stems)
         job.result_path = tmp_out
         job.status = "done"
         await _emit(job, job_id, "Mix ready", "DONE")
@@ -689,7 +718,7 @@ async def create_mix_job(
     task = asyncio.create_task(
         _run_mix_job(job, job_id, tmp_a, tmp_c, tmp_b, seconds, keylock, head_sec, tail_sec, format, grid,
                      analysis, user_plan, owned, transition_only, a_offset_sec, c_offset_sec,
-                     transition_only and strategies))
+                     transition_only and strategies, fragment_a_id, fragment_c_id))
     _mix_tasks.add(task)
     task.add_done_callback(_mix_tasks.discard)
     return {"job_id": job_id}
@@ -769,6 +798,17 @@ def _resolve_file(sound_fragment_id: str, path: str | None) -> tuple[str, bool]:
     return download_to_temp(file_key), True
 
 
+def _store_stems(sound_fragment_id: str, path: str) -> None:
+    """Make and keep the song's stems for later transitions (stems.py); a song
+    without them is still mixed, without stems."""
+    if not (STEMS_ON_ANALYZE and stem_store.available()):
+        return
+    try:
+        stem_store.make_and_store(sound_fragment_id, path)
+    except Exception as e:
+        logger.warning("Stems of SF=%s not made: %s", sound_fragment_id, e)
+
+
 def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
     local_path, is_temp = None, False
     try:
@@ -778,6 +818,7 @@ def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
         updated = save_analysis(sound_fragment_id, result)
         if updated:
             logger.info("Analyzed and stored SF=%s (temp=%s)", sound_fragment_id, is_temp)
+            _store_stems(sound_fragment_id, local_path)
         else:
             logger.warning("SF=%s not found in DB; analysis discarded", sound_fragment_id)
     except Exception:

@@ -8,6 +8,10 @@ where C's tempo is too far from A's for C to follow, and else an ending for A:
 an effect (echo, reverb, filter sweep), or a drop where A stops on a bar line
 and C comes in on it (tape stop, beat roll, noise riser).
 
+Where both songs' stems are known (stems.py), a good beat match becomes a stem
+blend before anything else: drums and bass swap on a bar line, the melodies
+cross over it, and the voices never meet.
+
 What the AI models hear in the two songs (taste.Taste) has a say: songs far
 apart are not beat-matched, alike ones blend more readily, and the ending is
 picked by how well it suits the genres and moods.
@@ -27,6 +31,7 @@ from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, 
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
                    _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_rate, two_fades,
                    vocal_share)
+from render import RENDER_SR, STEMS
 from taste import Taste
 
 # In a transition C must not be heard slowing down after the mix, so it may be
@@ -103,6 +108,12 @@ TAPE_STOP_BEATS = [1, 2, 2]
 # the drastic one is two bars long.
 BEAT_ROLLS = [[[1, 2], [0.5, 2], [0.25, 4]], [[1, 1], [0.5, 2], [0.25, 4], [0.125, 8]]]
 BIG_BEAT_ROLL = [[2, 1], [1, 2], [0.5, 4], [0.25, 8]]
+# Stem blend: a stem is playing in a beat where it is at most this far below the
+# song; C's drums and bass take over on a bar line at least this many beats
+# from the end; a voice is faded out over this many beats.
+STEM_ACTIVE_DB = 25.0
+STEM_LAST_SWAP_BEATS = 4
+VOICE_FADE_BEATS = 1
 # Names of the endings in the notes of plan_transition.
 ENDING_NAMES = {"reverb": "Reverb", "echo": "Echo", "filter": "Filter Sweep", "tape_stop": "Tape Stop",
                 "beat_roll": "Beat Roll", "riser": "Noise Riser"}
@@ -133,16 +144,21 @@ NO_GRID = {"source": "none", "strength": 0.0}
 def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str = "beats",
                     vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None,
                     music_a: dict | None = None, music_c: dict | None = None,
-                    note: Callable[[str], None] | None = None) -> dict:
+                    note: Callable[[str], None] | None = None, stems_a=None, stems_c=None) -> dict:
     """The plan for a transition clip: a special strategy where the songs allow
     one, else plan_mix. A held A plays past its own audio (see a.hold). vocals_a
     and vocals_c (analysis.vocal_segments) keep the voices from meeting; music_a
     and music_c (analysis.edge_listen) let the music have a say (see taste.py).
-    `note` is told, in words, how the choice goes."""
+    `note` is told, in words, how the choice goes. stems_a and stems_c are the
+    stems of A's tail and C's head (stems.EdgeStems), where known."""
     note = note or (lambda text: None)
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     taste = Taste(music_a, music_c)
-    plan = _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note)
+    plan = None
+    if stems_a is not None and stems_c is not None:
+        plan = _stem_blend_plan(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c,
+                                float(map_a.get("segment_offset_sec", 0.0)))
+    plan = plan or _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note)
     if taste.known:
         plan["music"] = taste.summary()
     note(f"AI chose {plan['strategy_name']}")
@@ -186,6 +202,89 @@ def _transition(a: Track, c: Track, map_a: dict, map_c: dict, attack_a: dict, at
     plan = _effect_plan(a, c, taste, note) or plan
     if plan is None:
         raise ValueError("segments too short for any beat-aligned overlap")
+    return plan
+
+
+def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vocals_a, vocals_c, taste: Taste,
+                     note: Callable[[str], None], stems_a, stems_c, offset_a: float) -> dict | None:
+    """The best beat match, its parts crossed one by one: C's drums and bass take
+    over on a bar line where C's drums play, C's melodies come in before it and
+    A's go after it, and A's voice is faded out in a pause before C sings (by the
+    swap where the keys clash), so the voices never meet."""
+    try:
+        plan = plan_mix(map_a, map_c, grid, MAX_TRANSITION_SPEEDUP, vocals_a, vocals_c)
+    except ValueError:
+        return None
+    a_in, c_in = plan["a"]["mix_start_sec"], plan["c"]["start_from_sec"]
+    rate, beats = plan["c"]["playback_rate"], plan["overlap_beats"]
+    beat = 60 / a.bpm
+    length = beats * beat
+    if (not plan["tempo_matched"] or plan["score"]["total"] >= BAD_SCORE + taste.score_bonus()
+            or not taste.may_beat_match() or _beats_late(c, c_in) or beats < 2 * BEATS_PER_BAR
+            or not stems_a.covers(a_in + offset_a, a_in + offset_a + length)
+            or not stems_c.covers(c_in, c_in + length * rate)):
+        return None
+
+    def active(stems, start: float, step: float) -> dict[str, np.ndarray]:
+        """Per stem, whether it plays in each beat of the overlap."""
+        n = int(round(step * RENDER_SR))
+        song = sum(stems.at(name, start, beats * n) for name in STEMS)
+        floor = 10 * np.log10(np.mean(song ** 2) + 1e-12) - STEM_ACTIVE_DB
+        out = {}
+        for name in STEMS:
+            x = stems.at(name, start, beats * n).reshape(beats, n, 2)
+            out[name] = 10 * np.log10((x ** 2).mean(axis=(1, 2)) + 1e-12) > floor
+        return out
+
+    on_a, on_c = active(stems_a, a_in + offset_a, beat), active(stems_c, c_in, beat * rate)
+    # Drums and bass swap on a bar line from the middle on, once C's drums play.
+    first_drums = int(np.argmax(on_c["drums"])) if on_c["drums"].any() else beats
+    last_swap = beats - STEM_LAST_SWAP_BEATS
+    swap = min(max(beats // 2, first_drums), last_swap)
+    swap = min(int(np.ceil(swap / BEATS_PER_BAR)) * BEATS_PER_BAR, last_swap)
+    # A's voice goes before C's comes: in a pause of A's if there is one.
+    first_voice = int(np.argmax(on_c["vocals"])) if on_c["vocals"].any() else None
+    last_voice = beats if first_voice is None else first_voice
+    if keys_clash(a, c):
+        last_voice = min(last_voice, swap)
+    pauses = [j for j in range(max(VOICE_FADE_BEATS, last_voice - 2 * BEATS_PER_BAR), last_voice + 1)
+              if j == beats or not on_a["vocals"][j]]
+    voice_out = max(pauses) if pauses else max(last_voice, VOICE_FADE_BEATS)
+
+    t = lambda j: j * beat  # noqa: E731
+    fade = beat / 8
+
+    def curve(points: list[tuple[float, float]]) -> list[dict]:
+        out = [{"t": round(min(max(p, 0.0), length), 3), "db": round(max(db, MUTE_DB), 1)} for p, db in points]
+        return [p for i, p in enumerate(out) if i == 0 or p["t"] > out[i - 1]["t"]]
+
+    def fade_in(t0: float, t1: float) -> list[tuple[float, float]]:
+        return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.sin(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
+
+    def fade_out(t0: float, t1: float) -> list[tuple[float, float]]:
+        return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.cos(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
+
+    end = [(length, MUTE_DB)]
+    stem_automation = {
+        "a": {
+            "drums": curve([(0, 0), (t(swap) - fade, 0), (t(swap) + fade, MUTE_DB)] + end),
+            "bass": curve([(0, 0), (t(swap) - fade, 0), (t(swap) + fade, MUTE_DB)] + end),
+            "other": curve([(0, 0)] + fade_out(t(swap), length)),
+            "vocals": curve([(0, 0)] + fade_out(t(voice_out - VOICE_FADE_BEATS), t(voice_out)) + end),
+        },
+        "c": {
+            "drums": curve([(0, MUTE_DB), (t(swap) - fade, MUTE_DB), (t(swap) + fade, 0), (length, 0)]),
+            "bass": curve([(0, MUTE_DB), (t(swap) - fade, MUTE_DB), (t(swap) + fade, 0), (length, 0)]),
+            "other": curve(fade_in(0, t(swap)) + [(length, 0)]),
+            "vocals": curve([(0, MUTE_DB), (t(voice_out), MUTE_DB)]
+                            + fade_in(t(voice_out), t(voice_out + VOICE_FADE_BEATS)) + [(length, 0)]),
+        },
+    }
+    note(f"Both songs have stems: drums and bass swap on beat {swap + 1} of {beats}, "
+         + ("A's voice ends before C's starts" if first_voice is not None and on_a["vocals"].any()
+            else "the voices never meet"))
+    plan |= {"strategy": Strategy.STEM_BLEND.value, "strategy_name": Strategy.STEM_BLEND.label,
+             "stem_automation": stem_automation}
     return plan
 
 

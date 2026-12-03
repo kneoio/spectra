@@ -66,6 +66,7 @@ class Strategy(StrEnum):
     TAPE_STOP = "tape_stop"
     BEAT_ROLL = "beat_roll"
     NOISE_RISER = "noise_riser"
+    STEM_BLEND = "stem_blend"
     TEMPO_RAMP = "tempo_ramp"
 
     @property

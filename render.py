@@ -1,7 +1,9 @@
 """Render a mix plan (see mixer.plan_mix and strategies.plan_transition): A, held
 or ending in an effect where the plan says so, crossfaded into C on three bands
 per the plan's automation, with C's speed following the plan's tempo curve
-(time-stretched with rubberband, or resampled vinyl-style)."""
+(time-stretched with rubberband, or resampled vinyl-style). A plan with
+stem_automation, given the songs' stems (stems.py), crossfades the stems
+instead: vocals, drums, bass and the rest each on their own curve."""
 
 import argparse
 import io
@@ -36,6 +38,9 @@ ORIGINAL_TAIL_SEC = 0.25
 RAMP_PRE_SEC = 0.5
 RAMP_MAP_POINTS = 64
 RAMP_MARGIN_SEC = 0.5
+# With stems: the song itself becomes the sum of its stems (and back) over this long.
+STEM_JOIN_SEC = 0.05
+STEMS = ("vocals", "drums", "bass", "other")
 BANDS = ("low", "mid", "high")
 
 
@@ -233,22 +238,78 @@ def build_a_output(a_audio: np.ndarray, sr: int, plan: dict, keylock: bool = Tru
     return pad_or_trim(a_audio, int(round(plan["a"]["stop_sec"] * sr)))
 
 
+def _stem_gain(points: list[dict], n: int, sr: int) -> np.ndarray:
+    t = np.arange(n) / sr
+    return _db_to_gain(np.interp(t, [p["t"] for p in points], [p["db"] for p in points]))
+
+
+def _from_stems(original: np.ndarray, parts: dict[str, np.ndarray], curves: dict, sr: int, join_at_end: bool) -> np.ndarray:
+    """The stems (each as long as `original`) mixed on their gain curves (dB at
+    t seconds from their start; a stem without one is left at 0 dB), joined to
+    the untouched `original` at the start (or at the end, with join_at_end)."""
+    n = len(original)
+    out = sum(parts[name] * _stem_gain(curves[name], n, sr)[:, None] if name in curves else parts[name]
+              for name in STEMS)
+    join = min(int(STEM_JOIN_SEC * sr), n)
+    fade = np.linspace(0.0, 1.0, join)[:, None]
+    if join_at_end:
+        out[n - join:] = out[n - join:] * (1 - fade) + original[n - join:] * fade
+    else:
+        out[:join] = original[:join] * (1 - fade) + out[:join] * fade
+    return out
+
+
+def _stem_plan(plan: dict, stems: dict | None) -> bool:
+    """The plan crossfades stems and they are all there, covering its overlap."""
+    if not plan.get("stem_automation") or not stems or not stems.get("a") or not stems.get("c"):
+        return False
+    a, c = plan["a"], plan["c"]
+    c_end = c["start_from_sec"] + (a["stop_sec"] - a["mix_start_sec"]) * c["playback_rate"]
+    return stems["a"].covers(a["mix_start_sec"], a["stop_sec"]) and stems["c"].covers(c["start_from_sec"], c_end)
+
+
+def _c_stems(stems, sr: int, plan: dict, keylock: bool, n: int) -> dict[str, np.ndarray]:
+    """C's stems for the first n samples of C's output, at C's speed."""
+    start = plan["c"]["start_from_sec"]
+    if all(abs(p["rate"] - 1.0) < RATE_EPSILON for p in plan["tempo"]):
+        return {name: stems.at(name, start, n) for name in STEMS}
+    out = {}
+    for name in STEMS:
+        whole = stems.at(name, 0.0, int(round(stems.end_sec * sr)))
+        out[name] = pad_or_trim(build_c_output(whole, sr, plan, keylock), n)
+    return out
+
+
 def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
-              c_gain_release_sec: float | None = None) -> np.ndarray:
+              c_gain_release_sec: float | None = None, stems: dict | None = None) -> np.ndarray:
     """The mixed A->C audio (stereo, RENDER_SR), before peak normalization.
     With c_gain_release_sec C's gain_db returns to 0 dB over that time from C's
-    entry, for a clip after which a player continues the original C file."""
+    entry, for a clip after which a player continues the original C file.
+    `stems` ({"a": A's tail, "c": C's head}, stems.EdgeStems) are used where
+    the plan has stem_automation; without them its band automation is."""
     if keylock:
         check_rubberband()
 
     sr = RENDER_SR
     automation = plan["automation"]
+    use_stems = _stem_plan(plan, stems)
 
     a_audio = build_a_output(load_audio(path_a, sr), sr, plan, keylock)
-    a_mixed = _shaped(a_audio, automation, "a_db", sr, t0=-plan["a"]["mix_start_sec"], left=0.0)
+    if use_stems:
+        i0 = int(round(plan["a"]["mix_start_sec"] * sr))
+        n = len(a_audio) - i0
+        parts = {name: stems["a"].at(name, plan["a"]["mix_start_sec"], n) for name in STEMS}
+        a_mixed = a_audio.copy()
+        a_mixed[i0:] = _from_stems(a_audio[i0:], parts, plan["stem_automation"]["a"], sr, join_at_end=False)
+    else:
+        a_mixed = _shaped(a_audio, automation, "a_db", sr, t0=-plan["a"]["mix_start_sec"], left=0.0)
 
     c_audio = load_audio(path_c, sr)
     c_out = build_c_output(c_audio, sr, plan, keylock)
+    if use_stems:
+        n = min(int(round((plan["a"]["stop_sec"] - plan["a"]["mix_start_sec"]) * sr)), len(c_out))
+        parts = _c_stems(stems["c"], sr, plan, keylock, n)
+        c_out[:n] = _from_stems(c_out[:n], parts, plan["stem_automation"]["c"], sr, join_at_end=True)
     delay = float(plan["c"].get("delay_sec", 0.0))
     opening = (plan["a"].get("effect") or {}).get("open_sec")
     if opening:
@@ -257,7 +318,8 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     gain_db = np.full(len(c_out), float(plan["c"].get("gain_db", 0.0)))
     if c_gain_release_sec:
         gain_db *= np.clip(1 - np.arange(len(c_out)) / ((c_gain_release_sec - delay) * sr), 0.0, 1.0)
-    c_mixed = _shaped(c_out, automation, "c_db", sr, t0=delay) * (10 ** (gain_db / 20))[:, None]
+    c_shaped = c_out if use_stems else _shaped(c_out, automation, "c_db", sr, t0=delay)
+    c_mixed = c_shaped * (10 ** (gain_db / 20))[:, None]
 
     c_start_sample = int(round((plan["a"]["mix_start_sec"] + delay) * sr))
     total_len = max(len(a_mixed), c_start_sample + len(c_mixed))
@@ -322,10 +384,10 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
 
 
 def render(plan: dict, path_a: str, path_c: str, out_path: str, keylock: bool = True, fmt: str = "wav",
-           transition_only: bool = False) -> None:
+           transition_only: bool = False, stems: dict | None = None) -> None:
     bounds = transition_bounds(plan) if transition_only else None
     mix = mix_audio(plan, path_a, path_c, keylock,
-                    c_gain_release_sec=bounds["duration_sec"] if bounds else None)
+                    c_gain_release_sec=bounds["duration_sec"] if bounds else None, stems=stems)
     if bounds:
         start = int(round(bounds["a_start_sec"] * RENDER_SR))
         mix = limit_peaks(mix[start:start + int(round(bounds["duration_sec"] * RENDER_SR))])
