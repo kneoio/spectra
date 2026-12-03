@@ -72,6 +72,8 @@ class MixAnalysis:
     map_a: dict
     map_c: dict
     grid: str
+    vocals_a: list[dict] | None = None
+    vocals_c: list[dict] | None = None
     last_used: float = field(default_factory=time.monotonic)
 
 
@@ -327,7 +329,8 @@ def _plan_summary(plan: dict) -> str:
     a, c = plan["a"], plan["c"]
     return (f"{plan.get('strategy')}, a {a.get('bpm')} bpm {a.get('key')} at {a.get('mix_start_sec')}s, "
             f"c {c.get('bpm')} bpm {c.get('key')} from {c.get('start_from_sec')}s, "
-            f"overlap {plan.get('overlap_sec')}s, score {plan.get('score')}")
+            f"overlap {plan.get('overlap_sec')}s, on bars {plan.get('on_bars')}, "
+            f"keys fit {plan.get('key_compatible')}, score {plan.get('score')}")
 
 
 def _mix_headers(plan: dict) -> dict:
@@ -390,6 +393,16 @@ async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
     return path_a, path_c
 
 
+def _vocals(path_a: str, path_c: str, seconds: float) -> tuple[list[dict] | None, list[dict] | None]:
+    """Vocal segments of A's tail and C's head, or (None, None) if they cannot be
+    found: the plan is then made without them."""
+    try:
+        return vocal_segments(path_a, "tail", seconds), vocal_segments(path_c, "head", seconds)
+    except Exception as e:
+        logger.warning("Vocal detection failed, planning without vocals: %s", e)
+        return None, None
+
+
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None) -> dict:
     """The plan to render: the user's plan as given, else a fresh one on the
@@ -406,12 +419,16 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         progress("Analyzing incoming track's head")
         map_c = spectral_map(path_c, "head", seconds)
     progress("Planning the crossfade")
+    if analysis and analysis.vocals_a is not None:
+        vocals_a, vocals_c = analysis.vocals_a, analysis.vocals_c
+    else:
+        vocals_a, vocals_c = _vocals(path_a, path_c, seconds)
     if use_strategies:
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
-        plan = plan_transition(map_a, map_c, attack_a, attack_c, grid)
+        plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c)
     else:
-        plan = plan_mix(map_a, map_c, grid)
+        plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c)
     return _absolutize_plan(plan, map_a["segment_offset_sec"])
 
 
@@ -437,7 +454,8 @@ async def analyze_mix(
         vocals_a = await run_in_threadpool(vocal_segments, path_a, "tail", seconds)
         vocals_c = await run_in_threadpool(vocal_segments, path_c, "head", seconds)
         report = transition_report(map_a, map_c, vocals_a, vocals_c, grid)
-        plan = _absolutize_plan(plan_mix(map_a, map_c, grid), map_a["segment_offset_sec"])
+        plan = _absolutize_plan(plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c),
+                                map_a["segment_offset_sec"])
     except HTTPException:
         _cleanup(path_a, path_c)
         raise
@@ -450,7 +468,7 @@ async def analyze_mix(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
     analysis_id = uuid.uuid4().hex
-    _mix_analyses[analysis_id] = MixAnalysis(path_a, path_c, map_a, map_c, grid)
+    _mix_analyses[analysis_id] = MixAnalysis(path_a, path_c, map_a, map_c, grid, vocals_a, vocals_c)
     return {"analysis_id": analysis_id, "expires_in_sec": MIX_ANALYSIS_TTL_SECONDS,
             **report, "suggested_plan": plan}
 

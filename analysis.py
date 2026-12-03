@@ -194,6 +194,11 @@ ATTACK_HOP_SEC = 0.002
 LOW_ONSET_HOP_SEC = 0.005
 LOW_ONSET_RISE_DB = 10.0
 LOW_ONSET_MIN_GAP_SEC = 0.1
+CHROMA_HZ = (100.0, 5000.0)
+# Bars are found from how much the chords of the beats before and after differ.
+DOWNBEAT_WINDOW_BEATS = 4
+BEATS_PER_BAR = 4
+SNARE_PARITY_RATIO = 1.5
 
 # (low_hz, high_hz) per band, covering 0..sr/2.
 BAND_RANGES = {
@@ -263,7 +268,11 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
     freqs = np.linspace(0, sr / 2, n_bins)
     band_bins = {name: np.where((freqs >= lo) & (freqs < hi))[0] for name, (lo, hi) in BAND_RANGES.items()}
 
-    times, rms_db = [], []
+    peaks = es.SpectralPeaks(orderBy="magnitude", magnitudeThreshold=1e-5, minFrequency=CHROMA_HZ[0],
+                             maxFrequency=CHROMA_HZ[1], maxPeaks=60, sampleRate=sr)
+    hpcp = es.HPCP(size=12, minFrequency=CHROMA_HZ[0], maxFrequency=CHROMA_HZ[1], sampleRate=sr)
+
+    times, rms_db, chroma = [], [], []
     levels_db = {name: [] for name in BAND_RANGES}
     for i, frame in enumerate(es.FrameGenerator(seg, frameSize=SPECTRAL_MAP_FRAME_SIZE,
                                                  hopSize=SPECTRAL_MAP_HOP_SIZE, startFromZero=True)):
@@ -273,12 +282,18 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
         for name, bins in band_bins.items():
             energy = float(np.sum(spec[bins] ** 2)) if len(bins) else 0.0
             levels_db[name].append(10 * np.log10(energy + 1e-12))
+        chroma.append(hpcp(*peaks(spec)))
 
     bpm, beats, beats_confidence, _, _ = es.RhythmExtractor2013(method="multifeature")(seg)
 
     low_onsets = _low_onsets(seg, sr)
 
     key, scale, key_strength = es.KeyExtractor()(seg)
+
+    snare_hop = int(ATTACK_HOP_SEC * sr)
+    snare = _band_level(seg.astype(np.float64), sr, SNARE_ATTACK_BAND_HZ, snare_hop)
+    downbeat, downbeat_sure = _downbeat(np.array(chroma), hop_sec, np.maximum(0, np.diff(snare, prepend=snare[0])),
+                                        snare_hop / sr, float(bpm), np.asarray(beats, dtype=float))
 
     return {
         "segment": segment,
@@ -296,7 +311,55 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
         "key": key,
         "scale": scale,
         "key_strength": round(float(key_strength), 3),
+        "downbeat_sec": None if downbeat is None else round(downbeat, 4),
+        "downbeat_confidence": round(downbeat_sure, 3),
     }
+
+
+def _band_level(seg: np.ndarray, sr: int, band: tuple[float, float], hop: int) -> np.ndarray:
+    """RMS of one frequency band per `hop` samples, lightly smoothed."""
+    power = signal.sosfilt(signal.butter(2, band, btype="band", fs=sr, output="sos"), seg) ** 2
+    n = len(power) // hop
+    return signal.lfilter(np.ones(5) / 5, 1, np.sqrt(power[:n * hop].reshape(n, hop).mean(axis=1)))
+
+
+def _downbeat(chroma: np.ndarray, hop_sec: float, snare: np.ndarray, snare_hop: float, bpm: float,
+              beats: np.ndarray) -> tuple[float | None, float]:
+    """(seconds, sureness 0..1) of a beat that begins a bar, on the grid at bpm
+    phased on the detected beats (as mixer._beat_grid). Chords change on bar
+    lines, so it is the place in the bar where the chroma of the beats before
+    and after differ most; where a snare clearly hits every second beat, a bar
+    begins on one of the beats between. Sureness is how far the best place is
+    ahead of the next best."""
+    if bpm <= 0 or len(beats) < 2:
+        return None, 0.0
+    period = 60 / bpm
+    z = np.exp(2j * np.pi * (beats % period) / period).mean()
+    grid = np.arange((np.angle(z) % (2 * np.pi)) / (2 * np.pi) * period, len(chroma) * hop_sec, period)
+    w = DOWNBEAT_WINDOW_BEATS
+    if len(grid) < 4 * w:
+        return None, 0.0
+    tone = []
+    for b in grid:
+        i0 = int(b / hop_sec)
+        v = chroma[i0:max(i0 + 1, int((b + period) / hop_sec))].mean(axis=0)
+        tone.append(v / (np.linalg.norm(v) + 1e-9))
+    tone = np.array(tone)
+    change, count = np.zeros(BEATS_PER_BAR), np.zeros(BEATS_PER_BAR)
+    for i in range(w, len(tone) - w + 1):
+        before, after = tone[i - w:i].mean(axis=0), tone[i:i + w].mean(axis=0)
+        change[i % BEATS_PER_BAR] += 1 - before @ after / (np.linalg.norm(before) * np.linalg.norm(after) + 1e-9)
+        count[i % BEATS_PER_BAR] += 1
+    change /= np.maximum(count, 1)
+
+    hits = np.array([snare[int(max(0.0, b - 0.03) / snare_hop):int((b + 0.05) / snare_hop)].sum() for b in grid])
+    even, odd = hits[0::2].mean(), hits[1::2].mean()
+    places = list(range(BEATS_PER_BAR))
+    if max(even, odd) > SNARE_PARITY_RATIO * min(even, odd):
+        places = [p for p in places if p % 2 == (1 if even > odd else 0)]
+    ranked = sorted(places, key=lambda p: change[p], reverse=True)
+    best = ranked[0]
+    return float(grid[best]), float((change[best] - change[ranked[1]]) / (change[best] + 1e-9))
 
 
 def beat_attacks(path: str, segment: str, seconds: float) -> dict:
@@ -307,13 +370,7 @@ def beat_attacks(path: str, segment: str, seconds: float) -> dict:
     audio, _ = _load_mono(path, sample_rate=sr)
     seg = _segment_audio(audio, segment, seconds, sr).astype(np.float64)
     hop = int(ATTACK_HOP_SEC * sr)
-
-    def level(band: tuple[float, float]) -> np.ndarray:
-        power = signal.sosfilt(signal.butter(2, band, btype="band", fs=sr, output="sos"), seg) ** 2
-        n = len(power) // hop
-        return signal.lfilter(np.ones(5) / 5, 1, np.sqrt(power[:n * hop].reshape(n, hop).mean(axis=1)))
-
-    low, snare = level(LOW_ATTACK_BAND_HZ), level(SNARE_ATTACK_BAND_HZ)
+    low, snare = _band_level(seg, sr, LOW_ATTACK_BAND_HZ, hop), _band_level(seg, sr, SNARE_ATTACK_BAND_HZ, hop)
     low_rise = np.maximum(0, np.diff(np.log(low + 1e-3 * low.max() + 1e-12), prepend=0))
     low_rise[0] = 0
     return {"hop_sec": hop / sr, "low": low_rise, "snare": np.maximum(0, np.diff(snare, prepend=snare[0]))}

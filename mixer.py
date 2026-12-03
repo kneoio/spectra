@@ -1,8 +1,10 @@
 """Mix plans for A (outgoing, tail map) -> C (incoming, head map) from spectral
-maps. Track reads a map; plan_mix makes the classic beat-aligned crossfade with
-per-band automation placed where the two maps clash least; build_plan and the
-helpers around it make the plan dict that render.py plays, for plan_mix and for
-the special strategies in strategies.py."""
+maps. Track reads a map (and the vocal segments of its edge, if known); plan_mix
+makes the classic beat-aligned crossfade, on bar lines where the bars are known,
+with per-band automation placed where the two maps clash least and the voices of
+the two songs do not meet; build_plan and the helpers around it make the plan
+dict that render.py plays, for plan_mix and for the special strategies in
+strategies.py."""
 
 from enum import StrEnum
 from functools import cached_property
@@ -22,6 +24,23 @@ MIN_GRID_STRENGTH = 0.3
 GRID_SOURCES = ("beats", "kicks")
 SILENCE_DB = 30.0
 CONTEXT_SEC = 2.0
+# C's gain matches how loud the songs sound (K-weighted, gated like BS.1770)
+# over this long a stretch before A's mix start and after C's mix end.
+LOUDNESS_SEC = 6.0
+LOUDNESS_BLOCK_SEC = 0.4
+LOUDNESS_GATE_DB = 10.0
+K_WEIGHT_DB = {"sub": -4.0, "bass": -0.5, "low_mid": 0.0, "mid": 0.0, "high_mid": 3.0, "presence": 4.0, "air": 4.0}
+# Bars: a map's downbeat is trusted from this sureness on (see analysis._downbeat).
+BAR_MIN_CONFIDENCE = 0.15
+BAR_PENALTY = 0.15
+# Vocals: sampled this finely; a swap where both songs sing costs this much.
+VOCAL_STEP_SEC = 0.25
+VOCAL_WEIGHT = 0.2
+VOCAL_CENTER_WEIGHT = 3.0
+VOCAL_CLASH_SHARE = 0.25
+# Half the length of a mid/high swap: a bar, or a beat where keys or voices clash.
+SWAP_HALF_BEATS = 4
+QUICK_SWAP_HALF_BEATS = 1
 MAX_GAIN_DB = 6.0
 MUTE_DB = -60.0
 CUT_WEIGHT = 0.3
@@ -53,7 +72,7 @@ class Strategy(StrEnum):
 class Track:
     """One edge of a song (analysis.spectral_map): band levels, loudness, beats."""
 
-    def __init__(self, m: dict):
+    def __init__(self, m: dict, vocals: list[dict] | None = None):
         self.times = np.asarray(m["times"], dtype=float)
         self.hop = float(m["hop_sec"])
         self.bands = [b["name"] for b in m["bands"]]
@@ -65,6 +84,12 @@ class Track:
         self.duration = float(m.get("file_duration_sec", self.times[-1]))
         self.key = m["key"]
         self.scale = m["scale"]
+        self.k_weight = 10 ** (np.array([K_WEIGHT_DB.get(n, 0.0) for n in self.bands]) / 10)
+        downbeat = m.get("downbeat_sec")
+        sure = m.get("downbeat_confidence") or 0.0
+        self.downbeat = float(downbeat) if downbeat is not None and sure >= BAR_MIN_CONFIDENCE else None
+        # None: not known; []: known to have no vocals.
+        self.vocals = None if vocals is None else [(float(v["start"]), float(v["end"])) for v in vocals]
 
     def index(self, t):
         i = np.round((np.asarray(t, dtype=float) - self.times[0]) / self.hop).astype(int)
@@ -74,6 +99,30 @@ class Track:
         i0, i1 = self.index(t0), self.index(t1)
         p = 10 ** (self.rms_db[i0:max(i1, i0 + 1)] / 10)
         return float(10 * np.log10(p.mean() + 1e-12))
+
+    def loudness_db(self, t0: float, t1: float) -> float:
+        """How loud the stretch sounds: K-weighted band power, without the blocks
+        more than LOUDNESS_GATE_DB below its mean (pauses, breaks)."""
+        i0, i1 = int(self.index(t0)), int(self.index(t1))
+        p = (self.power[:, i0:max(i1, i0 + 1)] * self.k_weight[:, None]).sum(axis=0)
+        block = max(1, int(round(LOUDNESS_BLOCK_SEC / self.hop)))
+        blocks = p[:len(p) // block * block].reshape(-1, block).mean(axis=1) if len(p) >= block else p[None].mean(1)
+        kept = blocks[blocks >= blocks.mean() * 10 ** (-LOUDNESS_GATE_DB / 10)]
+        return float(10 * np.log10(kept.mean() + 1e-12))
+
+    def bar_beat(self, t: float) -> int | None:
+        """Which beat of its bar (0 = the downbeat) is at t, None if bars are not known."""
+        if self.downbeat is None or self.bpm <= 0:
+            return None
+        return int(round((t - self.downbeat) * self.bpm / 60)) % BEATS_PER_BAR
+
+    def voiced(self, t) -> np.ndarray:
+        """Whether there is a voice at each of the times (False where not known)."""
+        t = np.asarray(t, dtype=float)
+        out = np.zeros(t.shape, dtype=bool)
+        for start, end in self.vocals or []:
+            out |= (t >= start) & (t < end)
+        return out
 
     def group_power(self, group: str, t) -> np.ndarray:
         rows = [self.bands.index(n) for n in BAND_GROUPS[group]]
@@ -148,9 +197,27 @@ def _content_bounds(track: Track) -> tuple[float, float]:
 
 
 def gain_db(a: Track, c: Track, a_in: float, c_out: float) -> float:
-    """C's gain so that its level after the overlap matches A's before it."""
-    diff = a.mean_rms_db(a_in - CONTEXT_SEC, a_in) - c.mean_rms_db(c_out, c_out + CONTEXT_SEC)
+    """C's gain so that it sounds as loud after the overlap as A before it."""
+    diff = a.loudness_db(a_in - LOUDNESS_SEC, a_in) - c.loudness_db(c_out, c_out + LOUDNESS_SEC)
     return float(np.clip(diff, -MAX_GAIN_DB, MAX_GAIN_DB))
+
+
+def keys_clash(a: Track, c: Track) -> bool:
+    return not keys_compatible(camelot(a.key, a.scale), camelot(c.key, c.scale))
+
+
+def vocal_share(a: Track, c: Track, a_from: float, c_from: float, rate: float, t0: float, t1: float) -> float:
+    """Share of [t0, t1) of a mix (A from a_from, C from c_from at rate) in which
+    both songs sing; 0 where the vocals of either are not known."""
+    if not a.vocals or not c.vocals or t1 <= t0:
+        return 0.0
+    t = np.arange(t0, t1, VOCAL_STEP_SEC)
+    return float((a.voiced(a_from + t) & c.voiced(c_from + t * rate)).mean())
+
+
+def off_bar(track: Track, t: float) -> bool:
+    """t is known not to be on a downbeat."""
+    return track.bar_beat(t) not in (None, 0)
 
 
 def keyframer(a_in: float, c_in: float, rate: float):
@@ -240,11 +307,42 @@ def build_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float,
         "overlap_sec": round(length, 3),
         "tempo_matched": matched,
         "key_compatible": keys_compatible(cam_a, cam_c),
+        "on_bars": {"a": _bar_info(a, a_in), "c": _bar_info(c, c_in)},
+        "vocals_known": a.vocals is not None and c.vocals is not None,
         "score": score,
         "tempo": tempo_curve(c, c_in, rate, length),
         "automation": automation,
         "alternatives": alternatives or [],
     }
+
+
+def _bar_info(track: Track, t: float) -> bool | None:
+    """Whether a side starts on a downbeat; None where its bars are not known."""
+    beat = track.bar_beat(t)
+    return None if beat is None else beat == 0
+
+
+def _swap_clash(a: Track, c: Track, a_in: float, c_in: float, rate: float, center: float, half: float) -> float:
+    return vocal_share(a, c, a_in, c_in, rate, max(0.0, center - half), center + half)
+
+
+def _vocal_clash(a: Track, c: Track, a_in: float, c_in: float, rate: float, length: float) -> float:
+    """Share of singing together in the cleanest two bars around a bar line of
+    the overlap, where the mids and highs could be swapped."""
+    if not a.vocals or not c.vocals:
+        return 0.0
+    t = np.arange(0.0, length, VOCAL_STEP_SEC)
+    both = a.voiced(a_in + t) & c.voiced(c_in + t * rate)
+    if not both.any():
+        return 0.0
+    bar = BEATS_PER_BAR * 60 / a.bpm
+    centers = np.arange(bar, length - 1e-6, bar) if length > bar else [length / 2]
+    shares = []
+    for m in centers:
+        half = min(bar, m, length - m)
+        inside = (t >= m - half) & (t < m + half)
+        shares.append(float(both[inside].mean()) if inside.any() else 0.0)
+    return min(shares)
 
 
 def _score(a: Track, c: Track, a_in: float, c_in: float, length: float, rate: float, a_end: float) -> dict:
@@ -253,20 +351,24 @@ def _score(a: Track, c: Track, a_in: float, c_in: float, length: float, rate: fl
     pa = a.power[rows][:, a.index(a_in + k)]
     pc = c.power[rows][:, c.index(c_in + k * rate)]
 
-    a_ctx = a.mean_rms_db(a_in - CONTEXT_SEC, a_in)
+    a_ctx = a.loudness_db(a_in - LOUDNESS_SEC, a_in)
     c_out = c_in + length * rate
-    c_ctx = c.mean_rms_db(c_out, c_out + CONTEXT_SEC)
+    c_ctx = c.loudness_db(c_out, c_out + LOUDNESS_SEC)
     gain = float(np.clip(a_ctx - c_ctx, -MAX_GAIN_DB, MAX_GAIN_DB))
     pc = pc * 10 ** (gain / 10)
 
     masking = float(2 * np.minimum(pa, pc).sum() / ((pa + pc).sum() + 1e-12))
     continuity = abs(a_ctx - c_ctx - gain) / 12
     cut = CUT_WEIGHT * max(0.0, a_end - (a_in + length)) / max(a_end - a.times[0], 1e-6)
+    bars = BAR_PENALTY * (off_bar(a, a_in) + off_bar(c, c_in))
+    vocals = VOCAL_WEIGHT * _vocal_clash(a, c, a_in, c_in, rate, length)
     return {
-        "total": float(masking + continuity + cut),
+        "total": float(masking + continuity + cut + bars + vocals),
         "masking": masking,
         "continuity": continuity,
         "cut": float(cut),
+        "bars": float(bars),
+        "vocals": float(vocals),
         "c_gain_db": gain,
     }
 
@@ -274,15 +376,21 @@ def _score(a: Track, c: Track, a_in: float, c_in: float, length: float, rate: fl
 def _clash_center(a: Track, c: Track, group: str, a_in: float, c_in: float, rate: float,
                   beat: float, n_beats: int) -> float:
     """Bar boundary inside the overlap where the group's combined energy of A and
-    C (over one bar around it) is lowest."""
+    C (over one bar around it) is lowest; for the mids and highs, also where the
+    two songs do not sing at once."""
     bars = [j * beat for j in range(BEATS_PER_BAR, n_beats, BEATS_PER_BAR)] or [n_beats * beat / 2]
     window = np.arange(-BEATS_PER_BAR / 2, BEATS_PER_BAR / 2, a.hop / beat) * beat
+    length = n_beats * beat
 
-    def energy(t: float) -> float:
-        return float((a.group_power(group, a_in + t + window)
-                      + c.group_power(group, c_in + (t + window) * rate)).mean())
+    def cost(t: float) -> float:
+        energy = float((a.group_power(group, a_in + t + window)
+                        + c.group_power(group, c_in + (t + window) * rate)).mean())
+        if group == "low":
+            return energy
+        half = min(SWAP_HALF_BEATS * beat, t, length - t)
+        return energy * (1 + VOCAL_CENTER_WEIGHT * _swap_clash(a, c, a_in, c_in, rate, t, half))
 
-    return min(bars, key=energy)
+    return min(bars, key=cost)
 
 
 def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat: float, n_beats: int) -> dict:
@@ -291,7 +399,10 @@ def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat:
     result = {"low": bass_swap(kf, _clash_center(a, c, "low", a_in, c_in, rate, beat, n_beats), beat / 8, length)}
     for group in ("mid", "high"):
         center = _clash_center(a, c, group, a_in, c_in, rate, beat, n_beats)
-        half = min(BEATS_PER_BAR * beat, center, length - center)
+        half = min(SWAP_HALF_BEATS * beat, center, length - center)
+        # Clashing keys or voices are swapped quickly, so they are heard together only briefly.
+        if keys_clash(a, c) or _swap_clash(a, c, a_in, c_in, rate, center, half) > VOCAL_CLASH_SHARE:
+            half = min(half, QUICK_SWAP_HALF_BEATS * beat)
         frames = [kf(0, 0, MUTE_DB)]
         for f in np.linspace(0, 1, 5):
             gain_a = 20 * np.log10(max(np.cos(f * np.pi / 2), 1e-6))
@@ -302,12 +413,15 @@ def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat:
     return result
 
 
-def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float = MAX_TEMPO_SHIFT) -> dict:
+def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float = MAX_TEMPO_SHIFT,
+             vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None) -> dict:
     """The classic mix: the beat-aligned overlap (8 to 64 beats) where the low ends
-    of A and C clash least, C's tempo matched to A's where it is close enough."""
+    of A and C clash least, both starting on a downbeat where their bars are
+    known, C's tempo matched to A's where it is close enough. vocals_a and
+    vocals_c (analysis.vocal_segments) keep the voices from meeting."""
     if grid not in GRID_SOURCES:
         raise ValueError(f"grid must be one of {GRID_SOURCES}, got {grid!r}")
-    a, c = Track(map_a), Track(map_c)
+    a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     if a.bpm <= 0 or c.bpm <= 0:
         raise ValueError("no tempo found in the outgoing or incoming track")
     rate, tempo_matched = tempo_rate(a.bpm, c.bpm, max_speedup)
