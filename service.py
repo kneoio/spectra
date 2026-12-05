@@ -479,7 +479,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
     if use_strategies:
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
-        progress("AI is choosing the mix")
+        progress("Choosing the mix")
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
                                note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"])
     else:

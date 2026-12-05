@@ -180,20 +180,34 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
         reasons.append(text)
         tell(text)
 
-    a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     taste = Taste(music_a, music_c)
+    plan = _choose(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c)
+    # The AI decided only where its view of the music changed the choice: the
+    # same songs planned by the rules alone (neutral weights, the same draws)
+    # would have come out otherwise.
+    without = None
+    if taste.known:
+        plan["music"] = taste.summary()
+        rules = _choose(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, Taste(None, None),
+                        lambda text: None, stems_a, stems_c)
+        if rules["strategy"] != plan["strategy"]:
+            without = rules["strategy_name"]
+            note(f"Without AI the rules would choose {without}")
+    by_ai = without is not None
+    note(f"{'AI' if by_ai else 'Rules'} chose {plan['strategy_name']}")
+    plan["decision"] = {"by": "ai" if by_ai else "rules", "heard": taste.heard(), "without_ai": without,
+                        "reasons": reasons[-MAX_REASONS:]}
+    return plan
+
+
+def _choose(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str, vocals_a, vocals_c,
+            taste: Taste, note: Callable[[str], None], stems_a, stems_c) -> dict:
+    a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     plan = None
     if stems_a is not None and stems_c is not None:
         plan = _stem_blend_plan(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c,
                                 float(map_a.get("segment_offset_sec", 0.0)))
-    plan = plan or _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note)
-    if taste.known:
-        plan["music"] = taste.summary()
-    # Who decided: the AI models' view of the music where it is known, else the rules alone.
-    note(f"{'AI' if taste.known else 'Rules'} chose {plan['strategy_name']}")
-    plan["decision"] = {"by": "ai" if taste.known else "rules", "heard": taste.heard(),
-                        "reasons": reasons[-MAX_REASONS:]}
-    return plan
+    return plan or _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note)
 
 
 def _transition(a: Track, c: Track, map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str,
