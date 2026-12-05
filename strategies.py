@@ -159,6 +159,8 @@ PAN_STEP_BEATS = [1, 2, 2, 4]
 PAN_SWAP_CHANCE = 0.8
 
 NO_GRID = {"source": "none", "strength": 0.0}
+# The plan keeps the last this many notes of how the choice went (they go to the player in a header).
+MAX_REASONS = 5
 
 
 def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str = "beats",
@@ -171,7 +173,13 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     and music_c (analysis.edge_listen) let the music have a say (see taste.py).
     `note` is told, in words, how the choice goes. stems_a and stems_c are the
     stems of A's tail and C's head (stems.EdgeStems), where known."""
-    note = note or (lambda text: None)
+    tell = note or (lambda text: None)
+    reasons: list[str] = []
+
+    def note(text: str) -> None:
+        reasons.append(text)
+        tell(text)
+
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     taste = Taste(music_a, music_c)
     plan = None
@@ -181,7 +189,10 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     plan = plan or _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note)
     if taste.known:
         plan["music"] = taste.summary()
-    note(f"AI chose {plan['strategy_name']}")
+    # Who decided: the AI models' view of the music where it is known, else the rules alone.
+    note(f"{'AI' if taste.known else 'Rules'} chose {plan['strategy_name']}")
+    plan["decision"] = {"by": "ai" if taste.known else "rules", "heard": taste.heard(),
+                        "reasons": reasons[-MAX_REASONS:]}
     return plan
 
 

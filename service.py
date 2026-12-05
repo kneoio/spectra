@@ -282,6 +282,8 @@ def _check_plan(plan_json: str) -> dict:
         # make C come in late; a plan without them is no longer that strategy.
         dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["a"].pop("ramp", None),
                    plan["c"].pop("delay_sec", None), plan.pop("stem_automation", None)]
+        # A user's plan was not chosen by the planner.
+        plan.pop("decision", None)
         if any(dropped):
             plan.pop("strategy", None)
             plan.pop("strategy_name", None)
@@ -323,6 +325,8 @@ def _transition_info(plan: dict, a_offset_sec: float, c_offset_sec: float) -> di
     if "strategy" in plan:
         info["strategy"] = plan["strategy"]
         info["strategy_name"] = plan["strategy_name"]
+    if "decision" in plan:
+        info["decision"] = plan["decision"]
     info["a_start_sec"] = round(info["a_start_sec"] + a_offset_sec, 3)
     info["c_resume_sec"] = round(info["c_resume_sec"] + c_offset_sec, 3)
     return info
