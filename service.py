@@ -262,6 +262,10 @@ def _absolutize_plan(plan: dict, a_offset_sec: float) -> dict:
         plan["a"]["effect"]["cut_sec"] = round(plan["a"]["effect"]["cut_sec"] + a_offset_sec, 4)
     if "ramp" in plan["a"]:
         plan["a"]["ramp"]["from_sec"] = round(plan["a"]["ramp"]["from_sec"] + a_offset_sec, 4)
+    loop = plan["a"].get("loop")
+    for key in ("from_sec", "to_sec"):
+        if loop:
+            loop[key] = round(loop[key] + a_offset_sec, 4)
     return plan
 
 

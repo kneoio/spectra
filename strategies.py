@@ -29,7 +29,8 @@ from detect import BASS_LOOP_BEATS, drumminess, fade_start, find_groove, find_sn
 from dsp import ramp_time
 from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MUTE_DB,
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
-                   _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_rate, two_fades,
+                   _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
+                   two_fades,
                    vocal_share)
 from render import RENDER_SR, STEMS
 from taste import Taste
@@ -114,6 +115,25 @@ BIG_BEAT_ROLL = [[2, 1], [1, 2], [0.5, 4], [0.25, 8]]
 STEM_ACTIVE_DB = 25.0
 STEM_LAST_SWAP_BEATS = 4
 VOICE_FADE_BEATS = 1
+# Extended stem blend: where the match is near perfect and A's rhythm repeats bar
+# after bar, A's last bars before the swap (four, two or one) are played again
+# for one of EXTEND_BEATS more beats, without A's voice, while C's drums join
+# underneath at EXTEND_C_DRUMS_DB (and C's melodies wait where the keys clash);
+# then the swap goes on as in the stem blend. It needs a blend scoring under
+# EXTEND_MAX_SCORE, A's beat grid within EXTEND_SNAP_SEC of its detected beats at
+# both ends of the loop, drums and bass making at least EXTEND_RHYTHM_SHARE of
+# the loop, A's drums in all but one of its beats, each of A's last two bars or
+# more before the swap at least EXTEND_BAR_SIMILARITY like the next, and C's
+# drums in EXTEND_C_DRUMS_SHARE of its beats from the loop on.
+EXTEND_LOOP_BEATS = (16, 8, 4)
+EXTEND_BEATS = [8, 16, 16]
+EXTEND_MAX_SCORE = 0.3
+EXTEND_RHYTHM_SHARE = 0.2
+EXTEND_BAR_SIMILARITY = 0.75
+EXTEND_SNAP_SEC = 0.03
+EXTEND_C_DRUMS_SHARE = 0.75
+EXTEND_C_DRUMS_DB = -9.0
+EXTEND_ENVELOPE_STEPS = 4
 # Names of the endings in the notes of plan_transition.
 ENDING_NAMES = {"reverb": "Reverb", "echo": "Echo", "filter": "Filter Sweep", "tape_stop": "Tape Stop",
                 "beat_roll": "Beat Roll", "riser": "Noise Riser"}
@@ -268,45 +288,148 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
     last_voice = beats if first_voice is None else first_voice
     if keys_clash(a, c):
         last_voice = min(last_voice, swap)
+    loop = _stem_loop(a, c, plan, stems_a, stems_c, swap, beat, offset_a)
+    if loop:
+        # A's voice is gone before its bars come round again.
+        last_voice = min(last_voice, swap)
     pauses = [j for j in range(max(VOICE_FADE_BEATS, last_voice - 2 * BEATS_PER_BAR), last_voice + 1)
               if j == beats or not on_a["vocals"][j]]
     voice_out = max(pauses) if pauses else max(last_voice, VOICE_FADE_BEATS)
 
+    extra = loop["repeats"] * (loop["to_sec"] - loop["from_sec"]) if loop else 0.0
     t = lambda j: j * beat  # noqa: E731
+    at_swap = t(swap) + extra  # the swap, after A's bars played again
+    total = length + extra
     fade = beat / 8
 
     def curve(points: list[tuple[float, float]]) -> list[dict]:
-        out = [{"t": round(min(max(p, 0.0), length), 3), "db": round(max(db, MUTE_DB), 1)} for p, db in points]
+        out = [{"t": round(min(max(p, 0.0), total), 3), "db": round(max(db, MUTE_DB), 1)} for p, db in points]
         return [p for i, p in enumerate(out) if i == 0 or p["t"] > out[i - 1]["t"]]
 
-    def fade_in(t0: float, t1: float) -> list[tuple[float, float]]:
-        return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.sin(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
+    def fade_in(t0: float, t1: float, top: float = 0.0) -> list[tuple[float, float]]:
+        return [(t0 + (t1 - t0) * f, top + 20 * np.log10(max(np.sin(f * np.pi / 2), 1e-6)))
+                for f in np.linspace(0, 1, 9)]
 
     def fade_out(t0: float, t1: float) -> list[tuple[float, float]]:
         return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.cos(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
 
-    end = [(length, MUTE_DB)]
+    end = [(total, MUTE_DB)]
+    out_at_swap = [(0, 0), (at_swap - fade, 0), (at_swap + fade, MUTE_DB)] + end
+    in_at_swap = [(0, MUTE_DB), (at_swap - fade, MUTE_DB), (at_swap + fade, 0), (total, 0)]
+    if loop:
+        # C's drums join under A's while A's bars come round again.
+        c_drums = ([(0, MUTE_DB), (t(swap), MUTE_DB)] + fade_in(t(swap), t(swap) + BEATS_PER_BAR * beat,
+                                                                 EXTEND_C_DRUMS_DB)
+                   + [(at_swap - fade, EXTEND_C_DRUMS_DB), (at_swap + fade, 0), (total, 0)])
+    else:
+        c_drums = in_at_swap
     stem_automation = {
         "a": {
-            "drums": curve([(0, 0), (t(swap) - fade, 0), (t(swap) + fade, MUTE_DB)] + end),
-            "bass": curve([(0, 0), (t(swap) - fade, 0), (t(swap) + fade, MUTE_DB)] + end),
-            "other": curve([(0, 0)] + fade_out(t(swap), length)),
+            "drums": curve(out_at_swap),
+            "bass": curve(out_at_swap),
+            "other": curve([(0, 0)] + fade_out(at_swap, total)),
             "vocals": curve([(0, 0)] + fade_out(t(voice_out - VOICE_FADE_BEATS), t(voice_out)) + end),
         },
         "c": {
-            "drums": curve([(0, MUTE_DB), (t(swap) - fade, MUTE_DB), (t(swap) + fade, 0), (length, 0)]),
-            "bass": curve([(0, MUTE_DB), (t(swap) - fade, MUTE_DB), (t(swap) + fade, 0), (length, 0)]),
-            "other": curve(fade_in(0, t(swap)) + [(length, 0)]),
+            "drums": curve(c_drums),
+            "bass": curve(in_at_swap),
+            "other": curve(([(0, MUTE_DB), (at_swap - BEATS_PER_BAR * beat, MUTE_DB)]
+                            + fade_in(at_swap - BEATS_PER_BAR * beat, at_swap)) if loop and keys_clash(a, c)
+                           else fade_in(0, t(swap)) + [(total, 0)]),
             "vocals": curve([(0, MUTE_DB), (t(voice_out), MUTE_DB)]
-                            + fade_in(t(voice_out), t(voice_out + VOICE_FADE_BEATS)) + [(length, 0)]),
+                            + fade_in(t(voice_out), t(voice_out + VOICE_FADE_BEATS)) + [(total, 0)]),
         },
     }
-    note(f"Both songs have stems: drums and bass swap on beat {swap + 1} of {beats}, "
-         + ("A's voice ends before C's starts" if first_voice is not None and on_a["vocals"].any()
-            else "the voices never meet"))
-    plan |= {"strategy": Strategy.STEM_BLEND.value, "strategy_name": Strategy.STEM_BLEND.label,
-             "stem_automation": stem_automation}
+    voices = ("A's voice ends before C's starts" if first_voice is not None and on_a["vocals"].any()
+              else "the voices never meet")
+    if loop:
+        bars = int(round((loop["to_sec"] - loop["from_sec"]) / beat)) // BEATS_PER_BAR
+        times = {1: "once", 2: "twice"}.get(loop["repeats"], f"{loop['repeats']} times")
+        what, verb = ("last bar", "plays") if bars == 1 else (f"last {bars} bars", "play")
+        note(f"A near perfect match: A's {what} before the swap {verb} again {times} while C's drums join, "
+             f"then drums and bass swap; {voices}")
+        extra_beats = int(round(extra / beat))
+        stretch = total / length
+        for band in plan["automation"].values():
+            for p in band:
+                p["t"] = round(p["t"] * stretch, 3)
+        plan["a"]["stop_sec"] = round(plan["a"]["stop_sec"] + extra, 3)
+        plan["a"]["loop"] = loop
+        plan["overlap_beats"] = beats + extra_beats
+        plan["overlap_sec"] = round(total, 3)
+        plan["tempo"] = tempo_curve(c, c_in, rate, total)
+        strategy = Strategy.EXTENDED_STEM_BLEND
+    else:
+        note(f"Both songs have stems: drums and bass swap on beat {swap + 1} of {beats}, {voices}")
+        strategy = Strategy.STEM_BLEND
+    plan |= {"strategy": strategy.value, "strategy_name": strategy.label, "stem_automation": stem_automation}
     return plan
+
+
+def _stem_loop(a: Track, c: Track, plan: dict, stems_a, stems_c, swap: int, beat: float,
+               offset_a: float) -> dict | None:
+    """A's bars to play again before the swap of a stem blend, {"from_sec",
+    "to_sec", "repeats"} (times of A's tail segment, on the beat grid of the
+    blend), where the blend is near perfect and those bars repeat cleanly (see
+    EXTEND_*)."""
+    if plan["score"]["total"] >= EXTEND_MAX_SCORE or len(a.beats) < 2:
+        return None
+    a_in, c_in = plan["a"]["mix_start_sec"], plan["c"]["start_from_sec"]
+    rate, beats = plan["c"]["playback_rate"], plan["overlap_beats"]
+    for loop_beats in EXTEND_LOOP_BEATS:
+        if swap < loop_beats:
+            continue
+        # On the blend's own grid, so that C's beats stay on A's after each repeat.
+        start, stop = a_in + (swap - loop_beats) * beat, a_in + swap * beat
+        if max(float(np.min(np.abs(a.beats - x))) for x in (start, stop)) > EXTEND_SNAP_SEC:
+            continue
+        if not _repeats_cleanly(stems_a, start + offset_a, stop + offset_a, loop_beats, beat):
+            continue
+        repeats = max(1, int(_vary(_variation(a, c, "extend"), EXTEND_BEATS)) // loop_beats)
+        extra = repeats * (stop - start)
+        total = beats * beat + extra
+        c_end = c_in + total * rate
+        if c_end + C_END_MARGIN_SEC > c.duration or not stems_c.covers(c_in, c_end):
+            continue
+        # C's drums play from the loop on, so they can join under A's.
+        steps = int(round(total / beat))
+        n = int(round(beat * rate * RENDER_SR))
+        song = sum(stems_c.at(name, c_in, steps * n) for name in STEMS)
+        floor = 10 * np.log10(np.mean(song ** 2) + 1e-12) - STEM_ACTIVE_DB
+        drums = stems_c.at("drums", c_in, steps * n).reshape(steps, n, 2)
+        on = 10 * np.log10((drums ** 2).mean(axis=(1, 2)) + 1e-12) > floor
+        if on[swap:].mean() < EXTEND_C_DRUMS_SHARE:
+            continue
+        return {"from_sec": round(start, 4), "to_sec": round(stop, 4), "repeats": repeats}
+    return None
+
+
+def _repeats_cleanly(stems, start: float, stop: float, beats: int, beat: float) -> bool:
+    """A's `beats` from `start` to `stop` (file seconds) are made of drums and
+    bass, the drums in all but one beat, and each of its last bars (at least two)
+    sounds like the next."""
+    n = int(round(beat * RENDER_SR))
+    drums, bass = stems.at("drums", start, beats * n), stems.at("bass", start, beats * n)
+    song = sum(stems.at(name, start, beats * n) for name in STEMS)
+    power = lambda x: float(np.mean(x ** 2)) + 1e-12  # noqa: E731
+    if (power(drums) + power(bass)) / power(song) < EXTEND_RHYTHM_SHARE:
+        return False
+    floor = 10 * np.log10(power(song)) - STEM_ACTIVE_DB
+    per_beat = 10 * np.log10((drums.reshape(beats, n, 2) ** 2).mean(axis=(1, 2)) + 1e-12)
+    if (per_beat <= floor).sum() > 1:
+        return False
+    # The rhythm's loudness in quarter beats, bar by bar, over two bars at least.
+    beats = max(beats, 2 * BEATS_PER_BAR)
+    at = stop - beats * beat
+    if not stems.covers(at, stop):
+        return False
+    rhythm = (stems.at("drums", at, beats * n) + stems.at("bass", at, beats * n)).mean(axis=1)
+    step = n // EXTEND_ENVELOPE_STEPS
+    rhythm = rhythm[:beats * EXTEND_ENVELOPE_STEPS * step]
+    env = np.sqrt((rhythm.reshape(-1, step) ** 2).mean(axis=1))
+    bars = env.reshape(beats // BEATS_PER_BAR, -1)
+    likeness = [float(np.corrcoef(x, y)[0, 1]) for x, y in zip(bars, bars[1:])]
+    return bool(likeness) and min(likeness) >= EXTEND_BAR_SIMILARITY
 
 
 def _special_plan(strategy: Strategy, a: Track, c: Track, a_in: float, c_in: float, length: float, beats: int,

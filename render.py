@@ -40,6 +40,8 @@ RAMP_MAP_POINTS = 64
 RAMP_MARGIN_SEC = 0.5
 # With stems: the song itself becomes the sum of its stems (and back) over this long.
 STEM_JOIN_SEC = 0.05
+# A's bars played again (a.loop) join the music around them over this long.
+LOOP_JOIN_SEC = 0.01
 STEMS = ("vocals", "drums", "bass", "other")
 BANDS = ("low", "mid", "high")
 
@@ -225,10 +227,34 @@ def ramped_a(a_audio: np.ndarray, sr: int, ramp: dict, stop_sec: float, keylock:
     return np.concatenate([a_audio[:s0 + lead], warped])
 
 
+def looped(x: np.ndarray, sr: int, x_start_sec: float, loop: dict) -> np.ndarray:
+    """x (from x_start_sec of A's file) with A's bars from loop from_sec to
+    to_sec played again `repeats` times once they have played, each time joined
+    over LOOP_JOIN_SEC; what follows them comes later by as much."""
+    f, t = (int(round((loop[k] - x_start_sec) * sr)) for k in ("from_sec", "to_sec"))
+    if not 0 <= f < t <= len(x):
+        return x
+    pieces, end = [x[:t]], t
+    for s, e in [(f, t)] * loop["repeats"] + [(t, len(x))]:
+        j = min(int(LOOP_JOIN_SEC * sr), e - s, len(x) - end)
+        fade = np.linspace(0.0, 1.0, j)[:, None]
+        pieces += [x[end:end + j] * (1 - fade) + x[s:s + j] * fade, x[s + j:e]]
+        end = e
+    return np.concatenate(pieces)
+
+
+def loop_sec(plan: dict) -> float:
+    """How much later A's bars played again (a.loop) make the rest of A."""
+    loop = plan["a"].get("loop")
+    return loop["repeats"] * (loop["to_sec"] - loop["from_sec"]) if loop else 0.0
+
+
 def build_a_output(a_audio: np.ndarray, sr: int, plan: dict, keylock: bool = True) -> np.ndarray:
     """A's audio up to a.stop_sec, held (see holds.py), ending in an effect (see
     effects.py) or with its tempo ramped where the plan says so."""
     hold, effect, ramp = plan["a"].get("hold"), plan["a"].get("effect"), plan["a"].get("ramp")
+    if plan["a"].get("loop"):
+        a_audio = looped(a_audio, sr, 0.0, plan["a"]["loop"])
     if ramp:
         a_audio = ramped_a(a_audio, sr, ramp, plan["a"]["stop_sec"], keylock)
     if effect:
@@ -265,7 +291,8 @@ def _stem_plan(plan: dict, stems: dict | None) -> bool:
         return False
     a, c = plan["a"], plan["c"]
     c_end = c["start_from_sec"] + (a["stop_sec"] - a["mix_start_sec"]) * c["playback_rate"]
-    return stems["a"].covers(a["mix_start_sec"], a["stop_sec"]) and stems["c"].covers(c["start_from_sec"], c_end)
+    return (stems["a"].covers(a["mix_start_sec"], a["stop_sec"] - loop_sec(plan))
+            and stems["c"].covers(c["start_from_sec"], c_end))
 
 
 def _c_stems(stems, sr: int, plan: dict, keylock: bool, n: int) -> dict[str, np.ndarray]:
@@ -298,7 +325,10 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     if use_stems:
         i0 = int(round(plan["a"]["mix_start_sec"] * sr))
         n = len(a_audio) - i0
-        parts = {name: stems["a"].at(name, plan["a"]["mix_start_sec"], n) for name in STEMS}
+        start, loop = plan["a"]["mix_start_sec"], plan["a"].get("loop")
+        parts = {name: stems["a"].at(name, start, n) for name in STEMS}
+        if loop:
+            parts = {name: pad_or_trim(looped(part, sr, start, loop), n) for name, part in parts.items()}
         a_mixed = a_audio.copy()
         a_mixed[i0:] = _from_stems(a_audio[i0:], parts, plan["stem_automation"]["a"], sr, join_at_end=False)
     else:
