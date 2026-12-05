@@ -205,23 +205,44 @@ def _transition(a: Track, c: Track, map_a: dict, map_c: dict, attack_a: dict, at
     return plan
 
 
+def may_stem_blend(map_a: dict, map_c: dict, grid: str = "beats", vocals_a: list[dict] | None = None,
+                   vocals_c: list[dict] | None = None, music_a: dict | None = None,
+                   music_c: dict | None = None) -> bool:
+    """Whether a stem blend could be the plan for these songs, judged without
+    their stems: the beats match, the blend scores well and the songs are alike
+    enough. Where not, stems would not be used and need not be made."""
+    a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
+    return _stem_blend_match(a, c, map_a, map_c, grid, vocals_a, vocals_c, Taste(music_a, music_c)) is not None
+
+
+def _stem_blend_match(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vocals_a, vocals_c,
+                      taste: Taste) -> dict | None:
+    """The beat match a stem blend would cross part by part, if it is good enough for one."""
+    try:
+        plan = plan_mix(map_a, map_c, grid, MAX_TRANSITION_SPEEDUP, vocals_a, vocals_c)
+    except ValueError:
+        return None
+    if (not plan["tempo_matched"] or plan["score"]["total"] >= BAD_SCORE + taste.score_bonus()
+            or not taste.may_beat_match() or _beats_late(c, plan["c"]["start_from_sec"])
+            or plan["overlap_beats"] < 2 * BEATS_PER_BAR):
+        return None
+    return plan
+
+
 def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vocals_a, vocals_c, taste: Taste,
                      note: Callable[[str], None], stems_a, stems_c, offset_a: float) -> dict | None:
     """The best beat match, its parts crossed one by one: C's drums and bass take
     over on a bar line where C's drums play, C's melodies come in before it and
     A's go after it, and A's voice is faded out in a pause before C sings (by the
     swap where the keys clash), so the voices never meet."""
-    try:
-        plan = plan_mix(map_a, map_c, grid, MAX_TRANSITION_SPEEDUP, vocals_a, vocals_c)
-    except ValueError:
+    plan = _stem_blend_match(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste)
+    if plan is None:
         return None
     a_in, c_in = plan["a"]["mix_start_sec"], plan["c"]["start_from_sec"]
     rate, beats = plan["c"]["playback_rate"], plan["overlap_beats"]
     beat = 60 / a.bpm
     length = beats * beat
-    if (not plan["tempo_matched"] or plan["score"]["total"] >= BAD_SCORE + taste.score_bonus()
-            or not taste.may_beat_match() or _beats_late(c, c_in) or beats < 2 * BEATS_PER_BAR
-            or not stems_a.covers(a_in + offset_a, a_in + offset_a + length)
+    if (not stems_a.covers(a_in + offset_a, a_in + offset_a + length)
             or not stems_c.covers(c_in, c_in + length * rate)):
         return None
 

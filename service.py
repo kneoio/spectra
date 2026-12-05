@@ -14,7 +14,7 @@ from chain import HEAD_SEC, TAIL_SEC, render_chain
 from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
 import stems as stem_store
-from strategies import plan_transition
+from strategies import may_stem_blend, plan_transition
 from taste import Taste
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -420,7 +420,6 @@ def _stems_for(fragment_a_id: str | None, fragment_c_id: str | None, path_a: str
     fragments: stored, or made now; None where they cannot be had."""
     if not (fragment_a_id and fragment_c_id and stem_store.available()):
         return None
-    progress("Getting the songs' stems")
     found = {"a": stem_store.for_mix(fragment_a_id, path_a, "tail", progress),
              "c": stem_store.for_mix(fragment_c_id, path_c, "head", progress)}
     return found if found["a"] and found["c"] else None
@@ -428,14 +427,17 @@ def _stems_for(fragment_a_id: str | None, fragment_c_id: str | None, path_a: str
 
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
-              stems: dict | None = None) -> dict:
+              get_stems: Callable[[], dict | None] | None = None) -> tuple[dict, dict | None]:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
     plan_transition. `progress` is told each step's name as it begins, and with
-    use_strategies what the AI models heard and how the choice of strategy goes."""
+    use_strategies what the AI models heard and how the choice of strategy goes.
+    Returns the plan and the stems it was made with: get_stems gives them
+    (stored, or made now, which takes a while), and is only asked where a stem
+    blend could come of them (strategies.may_stem_blend)."""
     if plan is not None:
-        return plan
+        return plan, None
     if analysis:
         map_a, map_c = analysis.map_a, analysis.map_c
     else:
@@ -451,6 +453,13 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         heard_a, heard_c = _listen(path_a, path_c, seconds)
         vocals_a, vocals_c = heard_a["vocals"], heard_c["vocals"]
         music_a, music_c = heard_a["music"], heard_c["music"]
+    stems = None
+    if use_strategies and get_stems:
+        if may_stem_blend(map_a, map_c, grid, vocals_a, vocals_c, music_a, music_c):
+            progress("A stem blend may fit: getting the songs' stems")
+            stems = get_stems()
+        else:
+            progress("A clear case: mixing without stems")
     if stems:
         # The vocal stems know where the voices are better than the voice model.
         vocals_a = stems["a"].vocal_segments(map_a["segment_offset_sec"])
@@ -467,7 +476,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
                                note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"])
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c)
-    return _absolutize_plan(plan, map_a["segment_offset_sec"])
+    return _absolutize_plan(plan, map_a["segment_offset_sec"]), stems
 
 
 @app.post("/mix/analyze", dependencies=[Depends(security.mix_slot)])
@@ -563,11 +572,11 @@ async def mix_tracks(
             mix_plan = await run_in_threadpool(render_chain, path_a, tmp_b, path_c, tmp_out, head_sec, tail_sec, None, format)
         else:
             log_step = lambda step: logger.info("Mix [%s] %s", ref, step)  # noqa: E731
-            stems = None
-            if transition_only and user_plan is None and analysis is None:
-                stems = await run_in_threadpool(_stems_for, fragment_a_id, fragment_c_id, path_a, path_c, log_step)
-            mix_plan = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid,
-                                               transition_only, log_step, stems)
+            get_stems = None
+            if transition_only and user_plan is None and analysis is None and fragment_a_id and fragment_c_id:
+                get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, path_a, path_c, log_step)  # noqa: E731
+            mix_plan, stems = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid,
+                                                      transition_only, log_step, get_stems)
             logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
@@ -634,11 +643,11 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
                 render_chain, tmp_a, tmp_b, tmp_c, tmp_out, head_sec, tail_sec, progress, fmt)
         else:
             # Mixdeck's jobs get the classic plan; the special strategies only when asked for.
-            stems = None
-            if use_strategies and user_plan is None and analysis is None:
-                stems = await run_in_threadpool(_stems_for, fragment_a_id, fragment_c_id, tmp_a, tmp_c, progress)
-            job.plan = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
-                                               use_strategies, progress, stems)
+            get_stems = None
+            if use_strategies and user_plan is None and analysis is None and fragment_a_id and fragment_c_id:
+                get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, tmp_a, tmp_c, progress)  # noqa: E731
+            job.plan, stems = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
+                                                      use_strategies, progress, get_stems)
             if transition_only:
                 job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")
