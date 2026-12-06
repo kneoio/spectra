@@ -54,8 +54,8 @@ SWAP_GROOVE_BEATS = 8
 # A straight grid is trusted this many beats past the groove it was fitted on.
 GROOVE_TRUST_BEATS = 16
 PAD_OVERLAP_SEC = (13.0, 18.0)
-PAD_MIN_OVERLAP_SEC = (10.0, 14.0)
-PAD_CLASH_OVERLAP_SEC = (8.0, 11.0)
+PAD_MIN_OVERLAP_SEC = (6.0, 9.0)
+PAD_CLASH_OVERLAP_SEC = (5.0, 7.0)
 PAD_MAX_STRETCH = 2.0
 PAD_LEAD_SEC = 1.0  # original pad before the stretched part, so the clip starts on A's own samples
 PAD_END_MARGIN_SEC = 0.5
@@ -214,7 +214,7 @@ def _transition(a: Track, c: Track, map_a: dict, map_c: dict, attack_a: dict, at
                 vocals_a: list[dict] | None, vocals_c: list[dict] | None, taste: Taste,
                 note: Callable[[str], None]) -> dict:
     hold_beats = _vary(_variation(a, c), list(HOLD_BEATS_CHOICES))
-    plan = _pad_plan(a, c)
+    plan = _pad_plan(a, c, note)
     for planner in (_groove_plan, _snare_plan):
         for beats in (hold_beats, HOLD_BEATS):
             plan = plan or planner(a, c, attack_a, attack_c, beats)
@@ -539,7 +539,7 @@ def _groove_info(g, source: str) -> dict:
     return {"source": source, "residual_ms": round(g.residual * 1000, 1)}
 
 
-def _pad_plan(a: Track, c: Track) -> dict | None:
+def _pad_plan(a: Track, c: Track, note: Callable[[str], None] | None = None) -> dict | None:
     """A ends on a pad: let it ring, stretched if it is short, while C comes in
     slowly; if C starts on a pad too, the two pads are blended."""
     pad_a = pad_at_end(a)
@@ -567,12 +567,15 @@ def _pad_plan(a: Track, c: Track) -> dict | None:
     # sing, C's voice waits until A's is going.
     sing = vocal_share(a, c, a_in, c_in, 1.0, 0.0, length * 0.6) > VOCAL_CLASH_SHARE
     bands = {
-        "low": two_fades(kf, (length * 0.35, length * 0.75), (length * 0.35, length * 0.75), length),
+        "low": two_fades(kf, (length * 0.2, length * 0.6), (length * 0.2, length * 0.6), length),
         "mid": two_fades(kf, (length * 0.2, length * 0.8) if sing else (length * 0.25, length),
                          (length * 0.4, length * 0.95) if sing else (0, length * 0.8), length),
         "high": two_fades(kf, (length * 0.15, length * 0.9),
                           (length * 0.3, length * 0.85) if sing else (0, length * 0.7), length),
     }
+    if note:
+        note(f"A's ending pad lasts {have:.1f} s, stretched {length / have:.1f}x to fill "
+             f"{length:.1f} s{'; C starts on a pad too' if pad_c else ''}")
     hold = {"kind": "pad", "from_sec": round(a_in + PAD_LEAD_SEC, 3), "to_sec": round(pad_end, 3),
             "duration_sec": round(length - PAD_LEAD_SEC, 3)}
     return _special_plan(strategy, a, c, a_in, c_in, length, int(round(length * a.bpm / 60)), {"hold": hold}, bands)
