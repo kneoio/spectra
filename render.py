@@ -413,14 +413,27 @@ def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
     }
 
 
+def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, stems: dict | None = None,
+                    before_sec: float = 0.0, after_sec: float = 0.0) -> np.ndarray:
+    """The plan's transition clip (transition_bounds), before peak limiting,
+    widened by before_sec of what plays before it (A as it is) and after_sec of
+    what follows it (C at its own speed and level)."""
+    bounds = transition_bounds(plan)
+    mix = mix_audio(plan, path_a, path_c, keylock, c_gain_release_sec=bounds["duration_sec"], stems=stems)
+    start = int(round(bounds["a_start_sec"] * RENDER_SR))
+    n = int(round(bounds["duration_sec"] * RENDER_SR))
+    before, after = int(round(before_sec * RENDER_SR)), int(round(after_sec * RENDER_SR))
+    if before > start:
+        raise ValueError("cannot widen the clip before the start of A")
+    return mix[start - before:start + n + after]
+
+
 def render(plan: dict, path_a: str, path_c: str, out_path: str, keylock: bool = True, fmt: str = "wav",
            transition_only: bool = False, stems: dict | None = None) -> None:
-    bounds = transition_bounds(plan) if transition_only else None
-    mix = mix_audio(plan, path_a, path_c, keylock,
-                    c_gain_release_sec=bounds["duration_sec"] if bounds else None, stems=stems)
-    if bounds:
-        start = int(round(bounds["a_start_sec"] * RENDER_SR))
-        mix = limit_peaks(mix[start:start + int(round(bounds["duration_sec"] * RENDER_SR))])
+    if transition_only:
+        mix = limit_peaks(transition_clip(plan, path_a, path_c, keylock, stems))
+    else:
+        mix = mix_audio(plan, path_a, path_c, keylock, stems=stems)
     write_audio(mix, out_path, fmt)
 
 

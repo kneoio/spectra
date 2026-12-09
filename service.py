@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
+from dj import VOICE_MODES, render_dj
 from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
 import stems as stem_store
@@ -42,6 +43,8 @@ MIX_ANALYSIS_TTL_SECONDS = 1800
 MAX_PLAN_RATE_SHIFT = 0.5
 MIN_MOOD_SCORE = 0.5
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+# /mix/dj: the strategy of A, the DJ's voice, then C.
+DJ_VOICE_BETWEEN = "voice_between"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("spectra.service")
@@ -797,6 +800,99 @@ async def mix_job_result(job_id: str) -> FileResponse:
         headers=_mix_headers(job.plan),
         background=BackgroundTask(_cleanup, job.result_path),
     )
+
+
+async def _fragment_file(sound_fragment_id: str, owned: list[str]) -> str:
+    """The original of a sound fragment as a local file; a downloaded copy is
+    appended to `owned` for the caller to delete."""
+    try:
+        path, is_temp = await run_in_threadpool(_resolve_file, sound_fragment_id, None)
+    except FileNotFoundError as e:
+        raise ValueError(str(e)) from e
+    if is_temp:
+        owned.append(path)
+    return path
+
+
+def _dj_info(info: dict, plan: dict | None) -> dict:
+    """X-Mix-Transition of a DJ clip: the clip's info with the plan's strategy,
+    or the fixed strategy of a voice between the songs."""
+    if plan is not None and "a_start_sec" in info:
+        info = {**info, "strategy": plan.get("strategy", "crossfade"),
+                "strategy_name": plan.get("strategy_name", "Crossfade")}
+    elif "a_start_sec" in info:
+        info = {**info, "strategy": DJ_VOICE_BETWEEN, "strategy_name": "Voice Between"}
+    return info
+
+
+@app.post("/mix/dj")
+async def mix_dj(
+    fragment_c_id: str = Form(..., description="incoming song as a sound fragment id"),
+    fragment_a_id: str | None = Form(None, description="outgoing song as a sound fragment id; omit for the first item of a session (the clip is C's start)"),
+    tts_path: str | None = Form(None, description="absolute path of the DJ's speech file on the shared disk, under SPECTRA_TTS_ROOTS"),
+    voice_mode: str | None = Form(None, description="with tts_path: over (the voice over the transition, the music ducked under it) or between (A, the voice, then C)"),
+    strategies: bool = Form(False, description="plan with the special strategies chosen with the AI models, as /mix/jobs does"),
+    format: str = Form(DEFAULT_MIX_FORMAT, description="output format: opus or wav"),
+    x_request_id: str | None = Header(None, description="id of the caller's request, to find it in the logs"),
+) -> FileResponse:
+    """A clip for jesoos's DJ streams: the transition from the end of A into
+    the start of C (or C's start alone without A), optionally with the DJ's
+    speech over it or between the songs. Returns the clip; X-Mix-Transition
+    holds its timings: a_start_sec (in A's file, with A), duration_sec,
+    c_resume_sec (in C's file), strategy and strategy_name (with A), and voice
+    {mode, start_sec, end_sec} (in the clip, with a voice); X-Mix-Plan the
+    transition's plan where one was made. Has its own reserved mix slots and
+    waits for a free slot instead of being refused at once."""
+    ref = _request_ref(x_request_id)
+    started = time.monotonic()
+    owned: list[str] = []
+    tmp_out = None
+    try:
+        _check_format(format)
+        if tts_path and voice_mode not in VOICE_MODES:
+            raise ValueError(f"voice_mode must be one of {', '.join(VOICE_MODES)} with tts_path")
+        if voice_mode and not tts_path:
+            raise ValueError("voice_mode is given without tts_path")
+        voice_path = security.tts_file(tts_path) if tts_path else None
+        logger.info("DJ mix [%s] received: %s -> %s, voice %s %s, strategies=%s format=%s", ref,
+                    fragment_a_id or "(start)", fragment_c_id, voice_mode or "none", tts_path or "", strategies, format)
+        async with security.dj_mix_slot():
+            logger.info("DJ mix [%s] slot taken at %.1fs", ref, time.monotonic() - started)
+            path_c = await _fragment_file(fragment_c_id, owned)
+            path_a = await _fragment_file(fragment_a_id, owned) if fragment_a_id else None
+            plan, stems = None, None
+            if path_a and voice_mode != "between":
+                log_step = lambda step: logger.info("DJ mix [%s] %s", ref, step)  # noqa: E731
+                get_stems = None
+                if strategies:
+                    get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, path_a, path_c, log_step)  # noqa: E731
+                plan, stems = await run_in_threadpool(_plan_for, path_a, path_c, None, None, DEFAULT_MIX_SECONDS,
+                                                      DEFAULT_MIX_GRID, strategies, log_step, get_stems)
+                logger.info("DJ mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(plan))
+            fd, tmp_out = tempfile.mkstemp(suffix=f".{format}")
+            os.close(fd)
+            info = await run_in_threadpool(render_dj, tmp_out, format, path_c, path_a, plan, voice_path, voice_mode,
+                                           True, stems)
+        info = _dj_info(info, plan)
+        headers = {"X-Mix-Transition": json.dumps(info), "X-Request-Id": ref}
+        if plan is not None:
+            headers["X-Mix-Plan"] = json.dumps(plan)
+        logger.info("DJ mix [%s] done at %.1fs: %d B, %s", ref, time.monotonic() - started,
+                    os.path.getsize(tmp_out), headers["X-Mix-Transition"])
+        return FileResponse(tmp_out, media_type=MEDIA_TYPES[format], filename=f"dj.{format}", headers=headers,
+                            background=BackgroundTask(_cleanup, *owned, tmp_out))
+    except HTTPException as e:
+        logger.warning("DJ mix [%s] refused at %.1fs: %s %s", ref, time.monotonic() - started, e.status_code, e.detail)
+        _cleanup(*owned, tmp_out)
+        raise
+    except (ValueError, RuntimeError) as e:
+        logger.warning("DJ mix [%s] not possible at %.1fs: %s", ref, time.monotonic() - started, e, exc_info=True)
+        _cleanup(*owned, tmp_out)
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("DJ mix [%s] failed at %.1fs", ref, time.monotonic() - started)
+        _cleanup(*owned, tmp_out)
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 def _resolve_file(sound_fragment_id: str, path: str | None) -> tuple[str, bool]:
