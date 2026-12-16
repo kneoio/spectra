@@ -1,4 +1,4 @@
-"""Clips for a DJ stream (POST /mix/dj): the end of song A into the start of
+"""Clips for live party shows (live.py): the end of song A into the start of
 song C, or the start of C alone, optionally with the DJ's speech.
 
 Voice modes:
@@ -9,14 +9,14 @@ Voice modes:
 
 The voice is brought to the loudness of the songs around it. Each clip starts
 and ends on the songs' own samples (SEAM_SEC untouched at a song's edge), so
-a player continues the original files at the returned positions. Every time
+the stream continues the original files at the returned positions. Every time
 in the returned info is in seconds: a_start_sec and c_resume_sec are positions
 in the songs' files, voice start_sec and end_sec positions in the clip."""
 
 import numpy as np
 
 from dsp import highpass
-from render import RENDER_SR, limit_peaks, load_audio, transition_bounds, transition_clip, write_audio
+from render import RENDER_SR, limit_peaks, load_audio, transition_bounds, transition_clip
 
 VOICE_MODES = ("over", "between")
 # Ducking: the music this far down under the voice, going down over the attack
@@ -39,8 +39,6 @@ C_LOUDNESS_SEC = 15.0
 SEAM_SEC = 0.25
 # over without A: where the voice starts in C, which starts ducked.
 INTRO_VOICE_AT_SEC = 0.3
-# Without A and without a voice: C's start as it is.
-INTRO_SEC = 2.0
 # between: how much of A's end plays (silence at its very end not counted),
 # fading out over its last A_FADE_SEC; the voice starts VOICE_OVERLAP_SEC before
 # A ends; C comes in, fading up to the ducked level over C_FADE_IN_SEC, this long
@@ -114,14 +112,15 @@ def _voice_info(mode: str, start: float, voice: np.ndarray) -> dict:
 
 
 def _over_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, keylock: bool,
-                     stems: dict | None) -> tuple[np.ndarray, dict]:
+                     stems: dict | None, earliest_a_sec: float) -> tuple[np.ndarray, dict]:
     """The plan's transition with the voice over its middle, the clip widened
-    (into A first, then into C) where the voice needs more room than it has."""
+    (into A first, not before earliest_a_sec, then into C) where the voice needs
+    more room than it has."""
     bounds = transition_bounds(plan)
     length = len(voice) / RENDER_SR
     room = length + DUCK_ATTACK_SEC + DUCK_RELEASE_SEC + 2 * SEAM_SEC
     short = max(0.0, room - bounds["duration_sec"])
-    before = min(short, bounds["a_start_sec"])
+    before = min(short, max(0.0, bounds["a_start_sec"] - earliest_a_sec))
     after = short - before
     clip = transition_clip(plan, path_a, path_c, keylock, stems, before, after)
     total = len(clip) / RENDER_SR
@@ -195,29 +194,30 @@ def _over_intro(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dic
                  "voice": _voice_info("over", INTRO_VOICE_AT_SEC, voice)}
 
 
-def render_dj(out_path: str, fmt: str, path_c: str, path_a: str | None = None, plan: dict | None = None,
-              voice_path: str | None = None, voice_mode: str | None = None, keylock: bool = True,
-              stems: dict | None = None) -> dict:
-    """Render a DJ clip to out_path and return its info (see the module doc).
-    With A and without voice "between", `plan` is the transition to render."""
+def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, voice_path: str | None = None,
+            voice_mode: str | None = None, keylock: bool = True, stems: dict | None = None,
+            earliest_a_sec: float = 0.0) -> tuple[np.ndarray, dict]:
+    """The clip (stereo float at RENDER_SR, peak limited) and its info (see the
+    module doc). With A and without voice "between", `plan` is the transition
+    to render; an "over" voice widens it into A no earlier than earliest_a_sec.
+    Without A and without voice there is no clip: it is empty, and C plays
+    from its start (c_resume_sec 0)."""
     voice = load_audio(voice_path) if voice_path else None
     if voice is not None and not len(voice):
-        raise ValueError("the voice file has no audio")
+        raise ValueError(f"the voice file {voice_path} has no audio")
     if path_a and voice_mode != "between":
         if plan is None:
             raise ValueError("a transition plan is needed")
         if voice is None:
             clip, info = transition_clip(plan, path_a, path_c, keylock, stems), dict(transition_bounds(plan))
         else:
-            clip, info = _over_transition(plan, path_a, path_c, voice, keylock, stems)
+            clip, info = _over_transition(plan, path_a, path_c, voice, keylock, stems, earliest_a_sec)
+    elif voice is None:
+        return np.zeros((0, 2)), {"duration_sec": 0.0, "c_resume_sec": 0.0}
     else:
         c_audio = load_audio(path_c)
-        if voice is None:
-            clip = c_audio[:int(round(INTRO_SEC * RENDER_SR))]
-            info = {"duration_sec": round(len(clip) / RENDER_SR, 3), "c_resume_sec": round(len(clip) / RENDER_SR, 3)}
-        elif voice_mode == "between":
+        if voice_mode == "between":
             clip, info = _between(load_audio(path_a) if path_a else None, c_audio, voice)
         else:
             clip, info = _over_intro(c_audio, voice)
-    write_audio(limit_peaks(clip), out_path, fmt)
-    return info
+    return limit_peaks(clip), info

@@ -1,6 +1,5 @@
 import asyncio
 import os
-import time
 from contextlib import asynccontextmanager
 
 from fastapi import HTTPException
@@ -11,15 +10,16 @@ from fastapi import HTTPException
 # protect CPU/memory.
 #
 # Interactive mixes (/mix, /mix/jobs, /mix/analyze) may run up to
-# MAX_CONCURRENT_MIXES at once and are refused (429) beyond that. DJ clips
-# (/mix/dj, jesoos's streams) have DJ_RESERVED_MIXES more slots on top that
-# interactive mixes never take, may also take any free interactive slot, and
-# wait up to DJ_SLOT_WAIT_SEC for a slot instead of being refused at once.
+# MAX_CONCURRENT_MIXES at once and are refused (429) beyond that. Live party
+# shows (/live, jesoos) render their transitions with priority: they have
+# LIVE_RESERVED_MIXES more slots on top that interactive mixes never take, may
+# also take any free interactive slot (so interactive users get 429 sooner
+# while shows are busy), and wait for a slot instead of being refused. The
+# HLS encoding of a show is not a mix and takes no slot.
 
 MAX_CONCURRENT_MIXES = int(os.environ.get("SPECTRA_MAX_CONCURRENT_MIXES", "2"))
-DJ_RESERVED_MIXES = int(os.environ.get("SPECTRA_DJ_RESERVED_MIXES", "1"))
-DJ_SLOT_WAIT_SEC = float(os.environ.get("SPECTRA_DJ_SLOT_WAIT_SEC", "60"))
-DJ_SLOT_POLL_SEC = 0.2
+LIVE_RESERVED_MIXES = int(os.environ.get("SPECTRA_LIVE_RESERVED_MIXES", "1"))
+LIVE_SLOT_POLL_SEC = 0.2
 ANALYZE_ROOTS = [os.path.realpath(p) for p in os.environ.get("SPECTRA_ANALYZE_ROOTS", "").split(os.pathsep) if p]
 TTS_ROOTS = [os.path.realpath(p) for p in os.environ.get("SPECTRA_TTS_ROOTS", "").split(os.pathsep) if p]
 
@@ -47,16 +47,12 @@ async def mix_slot():
 
 
 @asynccontextmanager
-async def dj_mix_slot():
-    """A slot for a DJ clip: any free one of all MAX_CONCURRENT_MIXES +
-    DJ_RESERVED_MIXES, waited for up to DJ_SLOT_WAIT_SEC (then 429)."""
+async def live_mix_slot():
+    """A slot for a live show's render: any free one of all
+    MAX_CONCURRENT_MIXES + LIVE_RESERVED_MIXES, waited for as long as it takes."""
     global _active_mixes
-    deadline = time.monotonic() + DJ_SLOT_WAIT_SEC
-    while _active_mixes >= MAX_CONCURRENT_MIXES + DJ_RESERVED_MIXES:
-        if time.monotonic() >= deadline:
-            raise HTTPException(status_code=429, detail="server is busy mixing, retry shortly",
-                                headers={"Retry-After": "10"})
-        await asyncio.sleep(DJ_SLOT_POLL_SEC)
+    while _active_mixes >= MAX_CONCURRENT_MIXES + LIVE_RESERVED_MIXES:
+        await asyncio.sleep(LIVE_SLOT_POLL_SEC)
     _active_mixes += 1
     try:
         yield
