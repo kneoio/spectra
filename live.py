@@ -34,6 +34,7 @@ Only jesoos calls the control endpoints (there is no authentication in spectra:
 the proxy must expose only the GETs of the playlist and its chunks)."""
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -47,7 +48,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 from fastapi import APIRouter, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -115,6 +116,9 @@ class Item:
     voice_mode: str | None
     strategies: bool
     generation: int
+    title: str | None = None  # the song's title, artist and slug, written into the playlist for the player
+    artist: str | None = None
+    slug_name: str | None = None
     state: str = "queued"  # queued, rendering, ready, playing, done, failed, dropped
     path: str | None = None
     is_temp: bool = False
@@ -405,6 +409,47 @@ class Session:
                     self.listed_end += duration
                 duration = None
 
+    def tagged_playlist(self) -> str:
+        """The playlist with each chunk's song, the way aivox lists it: #EXT-X-CUSTOM-SONG before the
+        first listed chunk of a song, and "Title - Artist" on each chunk's #EXTINF."""
+        with open(self._playlist()) as f:
+            lines = f.read().splitlines()
+        by_id = {item.item_id: item for item in self.items}
+        out: list[str] = []
+        extinf = None
+        shown = None
+        for line in lines:
+            if line.startswith("#EXTINF:"):
+                extinf = line
+                continue
+            if extinf is not None and line and not line.startswith("#"):
+                item = by_id.get(self._item_at(line))
+                duration = extinf[8:].split(",")[0]
+                if item is not None:
+                    if item.item_id != shown:
+                        song = {"title": item.title or "", "artist": item.artist or "", "slugName": item.slug_name or ""}
+                        out.append("#EXT-X-CUSTOM-SONG:" + json.dumps(song, ensure_ascii=False, separators=(",", ":")))
+                        shown = item.item_id
+                    label = " - ".join(part for part in (item.title, item.artist) if part)
+                    out.append(f"#EXTINF:{duration},{label}")
+                else:
+                    out.append(extinf)
+                extinf = None
+            out.append(line)
+        return "\n".join(out) + "\n"
+
+    def _item_at(self, chunk: str) -> str | None:
+        """The item whose audio is in the middle of a listed chunk."""
+        span = self.segments.get(chunk)
+        if span is None:
+            return None
+        middle = (span[0] + span[1]) / 2
+        current = None
+        for sec, item_id in self.marks:
+            if sec <= middle:
+                current = item_id
+        return current
+
     def fetched(self, name: str | None) -> None:
         now = time.monotonic()
         self.last_fetch = now
@@ -583,6 +628,9 @@ class ItemRequest(BaseModel):
     tts_path: str | None = None
     voice_mode: str | None = None
     strategies: bool = False
+    title: str | None = None
+    artist: str | None = None
+    slug_name: str | None = None
 
 
 def _slug(slug: str) -> str:
@@ -651,7 +699,8 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
         logger.warning("Live [%s] item [%s] %s refused: %s %s", slug, ref, request.item_id, e.status_code, e.detail)
         raise
     item = Item(item_id=request.item_id, fragment_id=request.fragment_id, tts_path=tts,
-                voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation)
+                voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation,
+                title=request.title, artist=request.artist, slug_name=request.slug_name)
     s.items.append(item)
     s.pending.append(item)
     return {"item_id": item.item_id, "queued_item_ids": s.status()["queued_item_ids"]}
@@ -699,7 +748,7 @@ async def session_status(slug: str, x_request_id: str | None = Header(None)) -> 
 
 
 @router.get("/live/{slug}/{name}")
-async def player_file(slug: str, name: str) -> FileResponse:
+async def player_file(slug: str, name: str) -> Response:
     """The playlist or one of its chunks, for the player."""
     s = _session(slug)
     if name == PLAYLIST:
@@ -708,7 +757,7 @@ async def player_file(slug: str, name: str) -> FileResponse:
             raise HTTPException(status_code=404, detail="the stream has not started yet")
         s.fetched(None)
         s.scan()
-        return FileResponse(path, media_type=PLAYLIST_TYPE, headers={"Cache-Control": "no-cache"})
+        return Response(s.tagged_playlist(), media_type=PLAYLIST_TYPE, headers={"Cache-Control": "no-cache"})
     if not CHUNK_RE.fullmatch(name):
         raise HTTPException(status_code=404, detail="not found")
     path = os.path.join(s.dir, name)
