@@ -23,6 +23,9 @@ The stream:
   encoder is closed so its last chunk is listed, and the stream waits; a
   later item then starts like the first one (its intro, no transition). Each
   new run of the encoder is marked #EXT-X-DISCONTINUITY.
+- Pause stops the show where it is: nothing more is written and the clock stands, so the player
+  may stop fetching for up to PAUSE_MAX_SEC. Resume goes on; the player loads the playlist again and
+  starts at the live edge, where the show stopped.
 - Interrupt drops everything not yet written to the encoder (the rest of the
   current song, queued items and their renders), writes a FADE_OUT_SEC fade
   of the cut audio and closes the encoder: the player hears the cut within
@@ -63,6 +66,7 @@ LEAD_SEC = 8.0
 HOLD_SEC = 40.0
 FADE_OUT_SEC = 0.4
 IDLE_SEC = 120.0
+PAUSE_MAX_SEC = 900.0
 ENDED_TTL_SEC = 3600.0
 REAP_INTERVAL_SEC = 60.0
 TICK_SEC = 0.2
@@ -173,6 +177,7 @@ class Session:
     clock: float = 0.0  # estimated play position: wall time since first fetch, <= fetched_end
     last_fetch: float | None = None
     last_fetch_at: str | None = None
+    paused_at: float | None = None  # while paused: nothing is written, the clock stands, no fetch is expected
     errors: list = field(default_factory=list)
     io: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task | None = None
@@ -544,6 +549,12 @@ class Session:
                 await asyncio.sleep(TICK_SEC)
                 now = time.monotonic()
                 dt, last = now - last, now
+                if self.paused_at is not None:
+                    if now - self.paused_at > PAUSE_MAX_SEC:
+                        logger.info("Live [%s] paused for more than %.0fs: ended", self.slug, PAUSE_MAX_SEC)
+                        await self.finish("idle")
+                        return
+                    continue
                 if now - (self.last_fetch or self.created) > IDLE_SEC:
                     logger.info("Live [%s] no player fetch for %.0fs: ended", self.slug, IDLE_SEC)
                     await self.finish("idle")
@@ -662,7 +673,8 @@ class Session:
         return {"state": self.state, "current_item_id": current, "played_sec": round(played, 1),
                 "ahead_sec": round(ahead, 1), "queued_item_ids": queued, "last_fetch_at": self.last_fetch_at,
                 "next_item_due_sec": None if (due := self._due_sec()) is None else round(due, 1),
-                "ended_reason": self.ended_reason, "chunk_sec": CHUNK_SEC, "errors": self.errors}
+                "ended_reason": self.ended_reason, "chunk_sec": CHUNK_SEC, "paused": self.paused_at is not None,
+                "errors": self.errors}
 
 
 _sessions: dict[str, Session] = {}
@@ -804,6 +816,33 @@ async def interrupt_session(slug: str, x_request_id: str | None = Header(None)) 
         dropped = await s.interrupt()
     logger.info("Live [%s] interrupted [%s]: %d queued items dropped, cut at %.1fs of the stream", slug,
                 _ref(x_request_id), dropped, s.produced / SR)
+    return s.status()
+
+
+@router.post("/live/{slug}/pause")
+async def pause_session(slug: str, x_request_id: str | None = Header(None)) -> dict:
+    """Stop the show where it is: nothing more is written and the clock stands, so the player can stop
+    fetching for up to PAUSE_MAX_SEC. Items already appended stay queued."""
+    s = _session(slug)
+    if s.state == "ended":
+        raise HTTPException(status_code=409, detail=f"live session {slug} has ended")
+    if s.paused_at is None:
+        s.paused_at = time.monotonic()
+    logger.info("Live [%s] paused [%s]", slug, _ref(x_request_id))
+    return s.status()
+
+
+@router.post("/live/{slug}/resume")
+async def resume_session(slug: str, x_request_id: str | None = Header(None)) -> dict:
+    """Go on after a pause. The player is to load the playlist again: it then starts at the live edge, where
+    the show stopped."""
+    s = _session(slug)
+    if s.state == "ended":
+        raise HTTPException(status_code=409, detail=f"live session {slug} has ended")
+    if s.paused_at is not None:
+        s.paused_at = None
+        s.last_fetch = time.monotonic()  # the player's idle time starts again from now
+    logger.info("Live [%s] resumed [%s]", slug, _ref(x_request_id))
     return s.status()
 
 
