@@ -44,7 +44,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from fastapi import APIRouter, Header, HTTPException
@@ -119,6 +119,8 @@ class Item:
     title: str | None = None  # the song's title, artist and slug, written into the playlist for the player
     artist: str | None = None
     slug_name: str | None = None
+    remaining_sec: int | None = None  # estimated party time left from this item's start, from jesoos
+    length_sec: float | None = None  # estimated stream length of the item, set when it is rendered
     state: str = "queued"  # queued, rendering, ready, playing, done, failed, dropped
     path: str | None = None
     is_temp: bool = False
@@ -144,6 +146,7 @@ class Session:
     slug: str
     dir: str
     created: float = field(default_factory=time.monotonic)
+    started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))  # stream sec 0, for the playlist's times
     state: str = "waiting"  # waiting, running, ended
     ended_reason: str | None = None
     ended_at: float | None = None
@@ -328,6 +331,7 @@ class Session:
             if plan is not None:
                 info = {**info, "strategy": plan.get("strategy", "crossfade")}
         item.clip, item.audio, item.info = _int16(clip), audio, info
+        item.length_sec = (len(item.clip) + len(audio) - item.c_resume) / SR
 
     def _fail(self, item: Item, error: str) -> None:
         item.state = "failed"
@@ -411,24 +415,39 @@ class Session:
 
     def tagged_playlist(self) -> str:
         """The playlist with each chunk's song, the way aivox lists it: #EXT-X-CUSTOM-SONG before the
-        first listed chunk of a song, and "Title - Artist" on each chunk's #EXTINF."""
+        first listed chunk of a song, and "Title - Artist" on each chunk's #EXTINF. For the player's
+        timelines: #EXT-X-CUSTOM-PARTY (start and estimated length of the whole show) before the first
+        chunk, an #EXT-X-DATERANGE per song next to its #EXT-X-CUSTOM-SONG, and #EXT-X-PROGRAM-DATE-TIME
+        on each chunk, all on one clock: started_at plus the stream time."""
         with open(self._playlist()) as f:
             lines = f.read().splitlines()
         by_id = {item.item_id: item for item in self.items}
         out: list[str] = []
         extinf = None
         shown = None
+        party_shown = False
         for line in lines:
             if line.startswith("#EXTINF:"):
                 extinf = line
                 continue
             if extinf is not None and line and not line.startswith("#"):
+                if not party_shown:
+                    party = self._party_tag()
+                    if party:
+                        out.append(party)
+                    party_shown = True
                 item = by_id.get(self._item_at(line))
                 duration = extinf[8:].split(",")[0]
+                span = self.segments.get(line)
+                if span is not None:
+                    out.append("#EXT-X-PROGRAM-DATE-TIME:" + self._utc(span[0]))
                 if item is not None:
                     if item.item_id != shown:
                         song = {"title": item.title or "", "artist": item.artist or "", "slugName": item.slug_name or ""}
                         out.append("#EXT-X-CUSTOM-SONG:" + json.dumps(song, ensure_ascii=False, separators=(",", ":")))
+                        daterange = self._daterange(item)
+                        if daterange:
+                            out.append(daterange)
                         shown = item.item_id
                     label = " - ".join(part for part in (item.title, item.artist) if part)
                     out.append(f"#EXTINF:{duration},{label}")
@@ -437,6 +456,38 @@ class Session:
                 extinf = None
             out.append(line)
         return "\n".join(out) + "\n"
+
+    def _utc(self, stream_sec: float) -> str:
+        """The playlist clock time of a stream time, ISO 8601 UTC with milliseconds."""
+        at = self.started_at + timedelta(seconds=stream_sec)
+        return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _daterange(self, item: Item) -> str | None:
+        """The song's #EXT-X-DATERANGE: its start and estimated length, fixed once the song has started
+        so every reload repeats the same values."""
+        if item.start_sec is None or item.length_sec is None:
+            return None
+        attrs = [f'ID="{_quoted(item.item_id)}"', f'START-DATE="{self._utc(item.start_sec)}"',
+                 f"DURATION={item.length_sec:.3f}"]
+        if item.title:
+            attrs.append(f'X-TITLE="{_quoted(item.title)}"')
+        if item.artist:
+            attrs.append(f'X-ARTIST="{_quoted(item.artist)}"')
+        return "#EXT-X-DATERANGE:" + ",".join(attrs)
+
+    def _party_tag(self) -> str | None:
+        """#EXT-X-CUSTOM-PARTY: when the show started and its estimated length, the time already played
+        up to the latest started item plus what jesoos estimated is left from there."""
+        started = [item for item in self.items if item.start_sec is not None]
+        if not started:
+            return None
+        first = min(item.start_sec for item in started)
+        latest = [item for item in started if item.remaining_sec is not None]
+        party = {"startDate": self._utc(first), "durationSec": None}
+        if latest:
+            last = max(latest, key=lambda item: item.start_sec)
+            party["durationSec"] = round(last.start_sec + last.remaining_sec - first)
+        return "#EXT-X-CUSTOM-PARTY:" + json.dumps(party, separators=(",", ":"))
 
     def _item_at(self, chunk: str) -> str | None:
         """The item whose audio is in the middle of a listed chunk."""
@@ -622,6 +673,11 @@ async def stop() -> None:
 # --- HTTP ----------------------------------------------------------------
 
 
+def _quoted(value: str) -> str:
+    """A value for a quoted HLS attribute, which may not hold a double quote or a line break."""
+    return value.replace('"', "'").replace("\r", " ").replace("\n", " ")
+
+
 class ItemRequest(BaseModel):
     item_id: str
     fragment_id: str
@@ -631,6 +687,7 @@ class ItemRequest(BaseModel):
     title: str | None = None
     artist: str | None = None
     slug_name: str | None = None
+    remaining_sec: int | None = None
 
 
 def _slug(slug: str) -> str:
@@ -700,7 +757,8 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
         raise
     item = Item(item_id=request.item_id, fragment_id=request.fragment_id, tts_path=tts,
                 voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation,
-                title=request.title, artist=request.artist, slug_name=request.slug_name)
+                title=request.title, artist=request.artist, slug_name=request.slug_name,
+                remaining_sec=request.remaining_sec)
     s.items.append(item)
     s.pending.append(item)
     return {"item_id": item.item_id, "queued_item_ids": s.status()["queued_item_ids"]}
