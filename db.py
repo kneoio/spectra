@@ -105,3 +105,40 @@ def save_analysis(sound_fragment_id: str, metadata: dict) -> int:
             return cur.rowcount
     finally:
         conn.close()
+
+
+# Genre and label names by id, as aivox's MetadataEnricher keeps them: names
+# rarely change, so each is read once per process.
+_tag_names: dict[str, dict[str, str]] = {"__genres": {}, "__labels": {}}
+
+
+def get_song_tags(sound_fragment_id: str) -> tuple[list[str], list[str]]:
+    """(genres, labels) of a SoundFragment by name, as aivox lists them in its
+    playlist: genre ids from mixpla__sound_fragment_genres ordered by genre
+    identifier, label ids from mixpla__sound_fragment_labels, each named by
+    the identifier in __genres / __labels; ids without a name are left out."""
+    conn = _connect()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT g.id FROM __genres g JOIN mixpla__sound_fragment_genres sfg ON g.id = sfg.genre_id "
+                "WHERE sfg.sound_fragment_id = %s ORDER BY g.identifier",
+                (sound_fragment_id,),
+            )
+            genre_ids = [str(r[0]) for r in cur.fetchall()]
+            cur.execute("SELECT label_id FROM mixpla__sound_fragment_labels WHERE id = %s", (sound_fragment_id,))
+            label_ids = [str(r[0]) for r in cur.fetchall()]
+            return _names(cur, "__genres", genre_ids), _names(cur, "__labels", label_ids)
+    finally:
+        conn.close()
+
+
+def _names(cur, table: str, ids: list[str]) -> list[str]:
+    cache = _tag_names[table]
+    for i in ids:
+        if i not in cache:
+            cur.execute(f"SELECT identifier FROM {table} WHERE id = %s", (i,))
+            row = cur.fetchone()
+            if row and row[0]:
+                cache[i] = row[0]
+    return [cache[i] for i in ids if i in cache]

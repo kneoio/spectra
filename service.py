@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from analysis import analyze, get_model_bundle, is_music, beat_attacks, edge_listen, spectral_map
 from transition import transition_report
-from db import get_original_file_key, save_analysis
+from db import get_original_file_key, get_song_tags, save_analysis
 from models_setup import ensure_models
 from storage import download_to_temp
 import live
@@ -818,6 +818,7 @@ live.setup(live.Hooks(
     fragment_exists=lambda fragment_id: bool(get_original_file_key(fragment_id)),
     resolve_file=lambda fragment_id: _resolve_file(fragment_id, None),
     plan=lambda *args: _live_plan(*args),
+    song_tags=get_song_tags,
 ))
 app.include_router(live.router)
 

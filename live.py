@@ -85,10 +85,11 @@ class Hooks:
     """What the live engine takes from the service: whether a sound fragment
     has an original file, the original as a local file (path, is_temp), and the
     plan of a transition (plan, stems) for (path_a, path_c, strategies,
-    fragment_a_id, fragment_c_id, log)."""
+    fragment_a_id, fragment_c_id, log), and the song's (genres, labels) by name."""
     fragment_exists: Callable[[str], bool]
     resolve_file: Callable[[str], tuple[str, bool]]
     plan: Callable[..., tuple[dict, dict | None]]
+    song_tags: Callable[[str], tuple[list[str], list[str]]] = lambda fragment_id: ([], [])
 
 
 _hooks: Hooks | None = None
@@ -119,6 +120,8 @@ class Item:
     title: str | None = None  # the song's title, artist and slug, written into the playlist for the player
     artist: str | None = None
     slug_name: str | None = None
+    genres: list[str] = field(default_factory=list)  # the song's genres and labels by name, for the playlist
+    labels: list[str] = field(default_factory=list)
     remaining_sec: int | None = None  # estimated party time left from this item's start, from jesoos
     length_sec: float | None = None  # estimated stream length of the item, set when it is rendered
     state: str = "queued"  # queued, rendering, ready, playing, done, failed, dropped
@@ -444,6 +447,7 @@ class Session:
                 if item is not None:
                     if item.item_id != shown:
                         song = {"title": item.title or "", "artist": item.artist or "", "slugName": item.slug_name or ""}
+                        song.update({k: v for k, v in (("genres", item.genres), ("labels", item.labels)) if v})
                         out.append("#EXT-X-CUSTOM-SONG:" + json.dumps(song, ensure_ascii=False, separators=(",", ":")))
                         daterange = self._daterange(item)
                         if daterange:
@@ -755,10 +759,16 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
     except HTTPException as e:
         logger.warning("Live [%s] item [%s] %s refused: %s %s", slug, ref, request.item_id, e.status_code, e.detail)
         raise
+    try:
+        genres, labels = await run_in_threadpool(_hooks.song_tags, request.fragment_id)
+    except Exception as e:
+        # The playlist then lists the song without them, as aivox does.
+        logger.warning("Live [%s] item [%s] %s: no genres or labels: %s", slug, ref, request.item_id, e)
+        genres, labels = [], []
     item = Item(item_id=request.item_id, fragment_id=request.fragment_id, tts_path=tts,
                 voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation,
                 title=request.title, artist=request.artist, slug_name=request.slug_name,
-                remaining_sec=request.remaining_sec)
+                genres=genres, labels=labels, remaining_sec=request.remaining_sec)
     s.items.append(item)
     s.pending.append(item)
     return {"item_id": item.item_id, "queued_item_ids": s.status()["queued_item_ids"]}
