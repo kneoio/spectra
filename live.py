@@ -153,6 +153,7 @@ class Session:
     state: str = "waiting"  # waiting, running, ended
     ended_reason: str | None = None
     ended_at: float | None = None
+    unheard_sec: float = 0.0  # at the end: how much of the stream the player had still to play
     end_requested: bool = False
     generation: int = 0
     items: list[Item] = field(default_factory=list)
@@ -421,9 +422,15 @@ class Session:
         first listed chunk of a song, and "Title - Artist" on each chunk's #EXTINF. For the player's
         timelines: #EXT-X-CUSTOM-PARTY (start and estimated length of the whole show) before the first
         chunk, an #EXT-X-DATERANGE per song next to its #EXT-X-CUSTOM-SONG, and #EXT-X-PROGRAM-DATE-TIME
-        on each chunk, all on one clock: started_at plus the stream time."""
-        with open(self._playlist()) as f:
-            lines = f.read().splitlines()
+        on each chunk, all on one clock: started_at plus the stream time. Before the first chunk the
+        playlist has no chunks, only the party tag (status warming_up)."""
+        if os.path.exists(self._playlist()):
+            with open(self._playlist()) as f:
+                lines = f.read().splitlines()
+        else:
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{CHUNK_SEC}", "#EXT-X-MEDIA-SEQUENCE:0"]
+            if self.state == "ended":
+                lines.append("#EXT-X-ENDLIST")
         by_id = {item.item_id: item for item in self.items}
         out: list[str] = []
         extinf = None
@@ -435,9 +442,7 @@ class Session:
                 continue
             if extinf is not None and line and not line.startswith("#"):
                 if not party_shown:
-                    party = self._party_tag()
-                    if party:
-                        out.append(party)
+                    out.append(self._party_tag())
                     party_shown = True
                 item = by_id.get(self._item_at(line))
                 duration = extinf[8:].split(",")[0]
@@ -459,6 +464,9 @@ class Session:
                     out.append(extinf)
                 extinf = None
             out.append(line)
+        if not party_shown:
+            at = len(out) - 1 if out and out[-1] == "#EXT-X-ENDLIST" else len(out)
+            out.insert(at, self._party_tag())
         return "\n".join(out) + "\n"
 
     def _utc(self, stream_sec: float) -> str:
@@ -479,19 +487,29 @@ class Session:
             attrs.append(f'X-ARTIST="{_quoted(item.artist)}"')
         return "#EXT-X-DATERANGE:" + ",".join(attrs)
 
-    def _party_tag(self) -> str | None:
+    def _party_tag(self) -> str:
         """#EXT-X-CUSTOM-PARTY: when the show started and its estimated length, the time already played
-        up to the latest started item plus what jesoos estimated is left from there."""
+        up to the latest started item plus what jesoos estimated is left from there (both null before
+        the show starts), and the show's status: warming_up until its first chunk is listed, running
+        from then on, finished once it has ended and the player has played what was left. The playlist
+        ends with #EXT-X-ENDLIST as soon as the last chunk is listed, so finished follows it by up to
+        about LEAD_SEC."""
         started = [item for item in self.items if item.start_sec is not None]
-        if not started:
-            return None
-        first = min(item.start_sec for item in started)
-        latest = [item for item in started if item.remaining_sec is not None]
-        party = {"startDate": self._utc(first), "durationSec": None}
-        if latest:
-            last = max(latest, key=lambda item: item.start_sec)
-            party["durationSec"] = round(last.start_sec + last.remaining_sec - first)
+        party = {"startDate": None, "durationSec": None}
+        if started:
+            first = min(item.start_sec for item in started)
+            party["startDate"] = self._utc(first)
+            latest = [item for item in started if item.remaining_sec is not None]
+            if latest:
+                last = max(latest, key=lambda item: item.start_sec)
+                party["durationSec"] = round(last.start_sec + last.remaining_sec - first)
+        party["status"] = ("finished" if self._heard_out()
+                           else "running" if os.path.exists(self._playlist()) else "warming_up")
         return "#EXT-X-CUSTOM-PARTY:" + json.dumps(party, separators=(",", ":"))
+
+    def _heard_out(self) -> bool:
+        """Whether the show has ended and the player is estimated to have played all of it."""
+        return self.state == "ended" and time.monotonic() >= self.ended_at + self.unheard_sec
 
     def _item_at(self, chunk: str) -> str | None:
         """The item whose audio is in the middle of a listed chunk."""
@@ -613,6 +631,7 @@ class Session:
         self.pieces.clear()
         self._finish_current()
         self.state, self.ended_reason, self.ended_at = "ended", reason, time.monotonic()
+        self.unheard_sec = max(0.0, self.produced / SR - self.clock) if self.fetched_end > 0 else 0.0
         logger.info("Live [%s] ended (%s) at %.1fs of the stream", self.slug, reason, self.produced / SR)
 
     async def destroy(self) -> None:
@@ -820,9 +839,6 @@ async def player_file(slug: str, name: str) -> Response:
     """The playlist or one of its chunks, for the player."""
     s = _session(slug)
     if name == PLAYLIST:
-        path = s._playlist()
-        if not os.path.exists(path):
-            raise HTTPException(status_code=404, detail="the stream has not started yet")
         s.fetched(None)
         s.scan()
         return Response(s.tagged_playlist(), media_type=PLAYLIST_TYPE, headers={"Cache-Control": "no-cache"})
