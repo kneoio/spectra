@@ -307,9 +307,16 @@ def _c_stems(stems, sr: int, plan: dict, keylock: bool, n: int) -> dict[str, np.
     return out
 
 
+C_CLIP_MARGIN_SEC = 10.0
+SHAPE_LEAD_SEC = 8.0
+
+
 def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
-              c_gain_release_sec: float | None = None, stems: dict | None = None) -> np.ndarray:
+              c_gain_release_sec: float | None = None, stems: dict | None = None,
+              c_limit_sec: float | None = None) -> np.ndarray:
     """The mixed A->C audio (stereo, RENDER_SR), before peak normalization.
+    With c_limit_sec only the first c_limit_sec of C's file are used, for a clip
+    that needs no more of it: the rest is not warped, which costs gigabytes.
     With c_gain_release_sec C's gain_db returns to 0 dB over that time from C's
     entry, for a clip after which a player continues the original C file.
     `stems` ({"a": A's tail, "c": C's head}, stems.EdgeStems) are used where
@@ -332,9 +339,16 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
         a_mixed = a_audio.copy()
         a_mixed[i0:] = _from_stems(a_audio[i0:], parts, plan["stem_automation"]["a"], sr, join_at_end=False)
     else:
-        a_mixed = _shaped(a_audio, automation, "a_db", sr, t0=-plan["a"]["mix_start_sec"], left=0.0)
+        # A is left as it is (0 dB) until its mix starts, so only from a little before that is it split
+        # into bands: doing it to the whole song took gigabytes.
+        mix_start = plan["a"]["mix_start_sec"]
+        k = max(0, int(round((mix_start - SHAPE_LEAD_SEC) * sr)))
+        a_mixed = np.concatenate([a_audio[:k],
+                                  _shaped(a_audio[k:], automation, "a_db", sr, t0=k / sr - mix_start, left=0.0)])
 
     c_audio = load_audio(path_c, sr)
+    if c_limit_sec is not None:
+        c_audio = c_audio[:int(round(c_limit_sec * sr))]
     c_out = build_c_output(c_audio, sr, plan, keylock)
     if use_stems:
         n = min(int(round((plan["a"]["stop_sec"] - plan["a"]["mix_start_sec"]) * sr)), len(c_out))
@@ -419,7 +433,12 @@ def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, 
     widened by before_sec of what plays before it (A as it is) and after_sec of
     what follows it (C at its own speed and level)."""
     bounds = transition_bounds(plan)
-    mix = mix_audio(plan, path_a, path_c, keylock, c_gain_release_sec=bounds["duration_sec"], stems=stems)
+    # The clip ends where C continues from c_resume_sec (plus what is asked after it); a few seconds
+    # more give the time-stretch its context. The rest of C's file is left out: warping all of it
+    # took gigabytes and ran a live show's server out of memory.
+    c_limit_sec = bounds["c_resume_sec"] + after_sec + C_CLIP_MARGIN_SEC
+    mix = mix_audio(plan, path_a, path_c, keylock, c_gain_release_sec=bounds["duration_sec"], stems=stems,
+                    c_limit_sec=c_limit_sec)
     start = int(round(bounds["a_start_sec"] * RENDER_SR))
     n = int(round(bounds["duration_sec"] * RENDER_SR))
     before, after = int(round(before_sec * RENDER_SR)), int(round(after_sec * RENDER_SR))
