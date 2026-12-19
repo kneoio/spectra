@@ -326,7 +326,7 @@ class Session:
         item.path, item.is_temp = _hooks.resolve_file(item.fragment_id)
         plan, stems = None, None
         log = lambda step: logger.info("Live [%s] %s: %s", self.slug, item.item_id, step)  # noqa: E731
-        if a_item is not None and item.voice_mode != "between":
+        if a_item is not None:
             plan, stems = _hooks.plan(a_item.path, item.path, item.strategies, a_item.fragment_id,
                                       item.fragment_id, log)
         clip, info = dj_clip(item.path, a_item.path if a_item else None, plan, item.tts_path, item.voice_mode,

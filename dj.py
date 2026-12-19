@@ -1,11 +1,15 @@
 """Clips for live party shows (live.py): the end of song A into the start of
 song C, or the start of C alone, optionally with the DJ's speech.
 
-Voice modes:
-- over: the voice is laid over the transition, with the music ducked under it
-  on a smooth curve and brought back up after the voice ends;
-- between: A fades out, the voice plays, and C comes in under its last words
-  and rises once it has ended.
+With A the clip is always the transition spectra plans for the two songs (the
+AI's view of the music, beat matching, filters, drums, stems...), with or without
+voice. The voice is laid into it, the music ducked under it on a smooth curve and
+brought back up after the voice ends. Voice modes:
+- over: the voice is in the middle of the transition;
+- between: the voice starts as A leaves (the plan's A stop), over C coming in.
+The clip is widened (into A first, then into C) where the voice needs more room.
+Without A, over puts the voice over C's start, and between plays the voice
+first, C coming in under its last words.
 
 The voice is brought to the loudness of the songs around it. Each clip starts
 and ends on the songs' own samples (SEAM_SEC untouched at a song's edge), so
@@ -39,17 +43,12 @@ C_LOUDNESS_SEC = 15.0
 SEAM_SEC = 0.25
 # over without A: where the voice starts in C, which starts ducked.
 INTRO_VOICE_AT_SEC = 0.3
-# between: how much of A's end plays (silence at its very end not counted),
-# fading out over its last A_FADE_SEC; the voice starts VOICE_OVERLAP_SEC before
-# A ends; C comes in, fading up to the ducked level over C_FADE_IN_SEC, this long
-# before the voice ends (at most half the voice).
-BETWEEN_A_SEC = 3.0
-A_FADE_SEC = 1.5
+# between with A: the voice starts this long before A stops.
 VOICE_OVERLAP_SEC = 0.3
+# between without A: C comes in, fading up to the ducked level over
+# C_FADE_IN_SEC, this long before the voice ends (at most half the voice).
 BETWEEN_C_LEAD_SEC = 1.5
 C_FADE_IN_SEC = 0.5
-SILENCE_DB = -50.0
-SILENCE_BLOCK_SEC = 0.05
 
 
 def loudness_db(x: np.ndarray, sr: int = RENDER_SR) -> float | None:
@@ -111,74 +110,47 @@ def _voice_info(mode: str, start: float, voice: np.ndarray) -> dict:
     return {"mode": mode, "start_sec": round(start, 3), "end_sec": round(start + len(voice) / RENDER_SR, 3)}
 
 
-def _over_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, keylock: bool,
-                     stems: dict | None, earliest_a_sec: float) -> tuple[np.ndarray, dict]:
-    """The plan's transition with the voice over its middle, the clip widened
-    (into A first, not before earliest_a_sec, then into C) where the voice needs
-    more room than it has."""
+def _voiced_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, mode: str, keylock: bool,
+                       stems: dict | None, earliest_a_sec: float) -> tuple[np.ndarray, dict]:
+    """The plan's transition with the voice laid into it (see the module doc),
+    the clip widened into A (not before earliest_a_sec) and C where the voice
+    needs more room than it has."""
     bounds = transition_bounds(plan)
     length = len(voice) / RENDER_SR
-    room = length + DUCK_ATTACK_SEC + DUCK_RELEASE_SEC + 2 * SEAM_SEC
-    short = max(0.0, room - bounds["duration_sec"])
-    before = min(short, max(0.0, bounds["a_start_sec"] - earliest_a_sec))
-    after = short - before
+    if mode == "over":
+        at = (bounds["duration_sec"] - length) / 2
+    else:
+        at = float(plan["a"]["stop_sec"]) - bounds["a_start_sec"] - VOICE_OVERLAP_SEC
+    lead, tail = SEAM_SEC + DUCK_ATTACK_SEC, DUCK_RELEASE_SEC + SEAM_SEC
+    before = min(max(0.0, lead - at), max(0.0, bounds["a_start_sec"] - earliest_a_sec))
+    at = max(at + before, lead)
+    after = max(0.0, at + length + tail - bounds["duration_sec"] - before)
     clip = transition_clip(plan, path_a, path_c, keylock, stems, before, after)
-    total = len(clip) / RENDER_SR
-    start = before + bounds["duration_sec"] / 2 - length / 2
-    start = float(np.clip(start, SEAM_SEC + DUCK_ATTACK_SEC, total - SEAM_SEC - DUCK_RELEASE_SEC - length))
-    i, j = int(round(start * RENDER_SR)), int(round((start + length) * RENDER_SR))
+    i, j = int(round(at * RENDER_SR)), int(round((at + length) * RENDER_SR))
     voice = leveled(voice, loudness_db(clip[i:j]))
-    out = _add(clip * duck_gain(len(clip), start, start + length)[:, None], voice, start)
-    info = {"a_start_sec": round(bounds["a_start_sec"] - before, 3), "duration_sec": round(total, 3),
-            "c_resume_sec": round(bounds["c_resume_sec"] + after, 3), "voice": _voice_info("over", start, voice)}
+    out = _add(clip * duck_gain(len(clip), at, at + length)[:, None], voice, at)
+    info = {"a_start_sec": round(bounds["a_start_sec"] - before, 3), "duration_sec": round(len(clip) / RENDER_SR, 3),
+            "c_resume_sec": round(bounds["c_resume_sec"] + after, 3), "voice": _voice_info(mode, at, voice)}
     return out, info
 
 
-def _audible_end(x: np.ndarray, sr: int = RENDER_SR) -> int:
-    """The sample after the last block of x above SILENCE_DB."""
-    block = int(SILENCE_BLOCK_SEC * sr)
-    n = len(x) // block
-    if n == 0:
-        return len(x)
-    db = 10 * np.log10((x[:n * block] ** 2).mean(axis=1).reshape(n, block).mean(axis=1) + 1e-12)
-    loud = np.flatnonzero(db > SILENCE_DB)
-    return len(x) if not loud.size else min(len(x), (int(loud[-1]) + 1) * block)
-
-
-def _between(a_audio: np.ndarray | None, c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dict]:
-    """A's end fading out (if there is A), the voice, then C coming in under the
-    voice's last words and rising once it has ended."""
-    sr, info = RENDER_SR, {}
-    a_part = np.zeros((0, 2))
-    if a_audio is not None:
-        end = _audible_end(a_audio)
-        a_from = max(0, end - int(BETWEEN_A_SEC * sr))
-        a_part = a_audio[a_from:end].copy()
-        fade = min(int(A_FADE_SEC * sr), len(a_part) - int(SEAM_SEC * sr))
-        if fade > 0:
-            a_part[-fade:] *= np.cos(np.linspace(0, np.pi / 2, fade))[:, None]
-        info["a_start_sec"] = round(a_from / sr, 3)
+def _voice_then_c(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dict]:
+    """The voice alone, then C coming in under its last words and rising once it
+    has ended."""
+    sr = RENDER_SR
     length = len(voice) / sr
-    voice_at = max(0.0, len(a_part) / sr - VOICE_OVERLAP_SEC) if len(a_part) else 0.0
-    voice_end = voice_at + length
-    c_at = max(voice_at, voice_end - min(BETWEEN_C_LEAD_SEC, length / 2))
-    total = voice_end + DUCK_RELEASE_SEC + SEAM_SEC
-    c_n = int(round((total - c_at) * sr))
-    c_part = c_audio[:c_n]
-    c_gain = duck_gain(len(c_part), 0.0, voice_end - c_at, from_start=True)
+    c_at = length - min(BETWEEN_C_LEAD_SEC, length / 2)
+    total = length + DUCK_RELEASE_SEC + SEAM_SEC
+    c_part = c_audio[:int(round((total - c_at) * sr))]
+    c_gain = duck_gain(len(c_part), 0.0, length - c_at, from_start=True)
     fade_in = min(int(C_FADE_IN_SEC * sr), len(c_part))
     c_gain[:fade_in] *= np.linspace(0, 1, fade_in)
-    targets = [db for db in (loudness_db(a_part) if len(a_part) else None,
-                             loudness_db(c_audio[:int(C_LOUDNESS_SEC * sr)])) if db is not None]
-    voice = leveled(voice, float(np.mean(targets)) if targets else None)
-    out = np.zeros((int(round(total * sr)), 2))
-    out[:len(a_part)] += a_part
-    out = _add(out, voice, voice_at)
+    voice = leveled(voice, loudness_db(c_audio[:int(C_LOUDNESS_SEC * sr)]))
+    out = _add(np.zeros((int(round(total * sr)), 2)), voice, 0.0)
     c0 = int(round(c_at * sr))
     out[c0:c0 + len(c_part)] += (c_part * c_gain[:, None])[:len(out) - c0]
-    info.update({"duration_sec": round(len(out) / sr, 3), "c_resume_sec": round(len(c_part) / sr, 3),
-                 "voice": _voice_info("between", voice_at, voice)})
-    return out, info
+    return out, {"duration_sec": round(len(out) / sr, 3), "c_resume_sec": round(len(c_part) / sr, 3),
+                 "voice": _voice_info("between", 0.0, voice)}
 
 
 def _over_intro(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -198,26 +170,23 @@ def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, vo
             voice_mode: str | None = None, keylock: bool = True, stems: dict | None = None,
             earliest_a_sec: float = 0.0) -> tuple[np.ndarray, dict]:
     """The clip (stereo float at RENDER_SR, peak limited) and its info (see the
-    module doc). With A and without voice "between", `plan` is the transition
-    to render; an "over" voice widens it into A no earlier than earliest_a_sec.
-    Without A and without voice there is no clip: it is empty, and C plays
-    from its start (c_resume_sec 0)."""
+    module doc). With A, `plan` is the transition to render, the voice (if any)
+    laid into it with A used no earlier than earliest_a_sec. Without A and
+    without voice there is no clip: it is empty, and C plays from its start
+    (c_resume_sec 0)."""
     voice = load_audio(voice_path) if voice_path else None
     if voice is not None and not len(voice):
         raise ValueError(f"the voice file {voice_path} has no audio")
-    if path_a and voice_mode != "between":
+    if path_a:
         if plan is None:
             raise ValueError("a transition plan is needed")
         if voice is None:
             clip, info = transition_clip(plan, path_a, path_c, keylock, stems), dict(transition_bounds(plan))
         else:
-            clip, info = _over_transition(plan, path_a, path_c, voice, keylock, stems, earliest_a_sec)
+            clip, info = _voiced_transition(plan, path_a, path_c, voice, voice_mode, keylock, stems, earliest_a_sec)
     elif voice is None:
         return np.zeros((0, 2)), {"duration_sec": 0.0, "c_resume_sec": 0.0}
     else:
         c_audio = load_audio(path_c)
-        if voice_mode == "between":
-            clip, info = _between(load_audio(path_a) if path_a else None, c_audio, voice)
-        else:
-            clip, info = _over_intro(c_audio, voice)
+        clip, info = _voice_then_c(c_audio, voice) if voice_mode == "between" else _over_intro(c_audio, voice)
     return limit_peaks(clip), info
