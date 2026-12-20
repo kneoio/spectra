@@ -8,7 +8,7 @@ brought back up after the voice ends. Voice modes:
 - over: the voice is in the middle of the transition;
 - between: the voice starts as A leaves (the plan's A stop), over C coming in.
 The clip is widened (into A first, then into C) where the voice needs more room.
-Without A, over puts the voice over C's start, and between plays the voice
+A voice alone (voice_clip) is an item without a song. Without A, over puts the voice over C's start, and between plays the voice
 first, C coming in under its last words.
 
 The voice is brought to the loudness of the songs around it. Each clip starts
@@ -164,6 +164,18 @@ def _over_intro(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dic
                voice, INTRO_VOICE_AT_SEC)
     return out, {"duration_sec": round(len(out) / sr, 3), "c_resume_sec": round(len(clip) / sr, 3),
                  "voice": _voice_info("over", INTRO_VOICE_AT_SEC, voice)}
+
+
+def voice_clip(voice_path: str, level_db: float | None) -> tuple[np.ndarray, dict]:
+    """The voice alone (stereo float at RENDER_SR, peak limited) at level_db
+    loudness, as it is if that is unknown, and its info: with no song, so
+    c_resume_sec is 0."""
+    voice = load_audio(voice_path)
+    if not len(voice):
+        raise ValueError(f"the voice file {voice_path} has no audio")
+    voice = leveled(voice, level_db)
+    return limit_peaks(voice), {"duration_sec": round(len(voice) / RENDER_SR, 3), "c_resume_sec": 0.0,
+                                "voice": _voice_info("only", 0.0, voice)}
 
 
 def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, voice_path: str | None = None,

@@ -56,7 +56,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import security
-from dj import VOICE_MODES, dj_clip
+from dj import C_LOUDNESS_SEC, VOICE_MODES, dj_clip, loudness_db, voice_clip
 from render import FFMPEG_PATH, RENDER_SR, load_audio
 
 SR = RENDER_SR
@@ -116,7 +116,7 @@ def _cleanup(path: str | None) -> None:
 @dataclass
 class Item:
     item_id: str
-    fragment_id: str
+    fragment_id: str | None  # None: the DJ's voice alone, no song (tts_path is then set)
     tts_path: str | None
     voice_mode: str | None
     strategies: bool
@@ -127,6 +127,7 @@ class Item:
     genres: list[str] = field(default_factory=list)  # the song's genres and labels by name, for the playlist
     labels: list[str] = field(default_factory=list)
     remaining_sec: int | None = None  # estimated party time left from this item's start, from jesoos
+    level_db: float | None = None  # a voice alone is brought to this loudness, that of the song before it
     length_sec: float | None = None  # estimated stream length of the item, set when it is rendered
     state: str = "queued"  # queued, rendering, ready, playing, done, failed, dropped
     path: str | None = None
@@ -283,7 +284,11 @@ class Session:
             return
         head = self.pending[0]
         cur = self.cur
-        a_item = cur if cur is not None and self.limit < len(cur.audio) else None
+        a_item = cur if cur is not None and self.limit < len(cur.audio) and head.fragment_id else None
+        if head.fragment_id is None and cur is not None:
+            # A voice alone follows the song's end, which then plays out whole, at the song's loudness.
+            self.limit = len(cur.audio)
+            head.level_db = loudness_db(cur.audio[-int(C_LOUDNESS_SEC * SR):].astype(np.float64) / 32767.0)
         head.state = "rendering"
         head.from_item = a_item.item_id if a_item else None
         task = asyncio.create_task(self._render(head, a_item, self.limit / SR if a_item else 0.0))
@@ -323,6 +328,12 @@ class Session:
                     item.info)
 
     def _render_sync(self, item: Item, a_item: Item | None, earliest_sec: float) -> None:
+        if item.fragment_id is None:
+            clip, info = voice_clip(item.tts_path, item.level_db)
+            item.c_resume = 0
+            item.clip, item.audio, item.info = _int16(clip), np.zeros((0, 2), dtype=np.int16), info
+            item.length_sec = len(item.clip) / SR
+            return
         item.path, item.is_temp = _hooks.resolve_file(item.fragment_id)
         plan, stems = None, None
         log = lambda step: logger.info("Live [%s] %s: %s", self.slug, item.item_id, step)  # noqa: E731
@@ -338,7 +349,7 @@ class Session:
         if a_item is not None:
             item.a_start = int(round(info["a_start_sec"] * SR))
             if plan is not None:
-                info = {**info, "strategy": plan.get("strategy", "crossfade")}
+                info = {**info, "strategy": plan["strategy"]}
         item.clip, item.audio, item.info = _int16(clip), audio, info
         item.length_sec = (len(item.clip) + len(audio) - item.c_resume) / SR
 
@@ -481,7 +492,8 @@ class Session:
 
     def _daterange(self, item: Item) -> str | None:
         """The song's #EXT-X-DATERANGE: its start and estimated length, fixed once the song has started
-        so every reload repeats the same values."""
+        so every reload repeats the same values. A song mixed from the one before it carries X-STRATEGY,
+        the mixing's name (mixer.Strategy value), and one with the DJ's voice X-VOICE (over or between)."""
         if item.start_sec is None or item.length_sec is None:
             return None
         attrs = [f'ID="{_quoted(item.item_id)}"', f'START-DATE="{self._utc(item.start_sec)}"',
@@ -490,6 +502,10 @@ class Session:
             attrs.append(f'X-TITLE="{_quoted(item.title)}"')
         if item.artist:
             attrs.append(f'X-ARTIST="{_quoted(item.artist)}"')
+        if item.info.get("strategy"):
+            attrs.append(f'X-STRATEGY="{item.info["strategy"]}"')
+        if item.info.get("voice"):
+            attrs.append(f'X-VOICE="{item.info["voice"]["mode"]}"')
         return "#EXT-X-DATERANGE:" + ",".join(attrs)
 
     def _party_tag(self) -> str:
@@ -715,7 +731,7 @@ def _quoted(value: str) -> str:
 
 class ItemRequest(BaseModel):
     item_id: str
-    fragment_id: str
+    fragment_id: str | None = None
     tts_path: str | None = None
     voice_mode: str | None = None
     strategies: bool = False
@@ -764,7 +780,9 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
     """Append the next item: its song (fragment_id), and optionally the DJ's
     speech (tts_path, an absolute path under SPECTRA_TTS_ROOTS) over the
     transition into it ("over") or between the songs ("between"). It is mixed
-    from the previous item when it arrives and played after the queued ones."""
+    from the previous item when it arrives and played after the queued ones.
+    Without fragment_id the item is the speech alone (tts_path, no voice_mode):
+    the song before it plays to its end, then the speech, at that song's loudness."""
     s = _session(slug)
     ref = _ref(x_request_id)
     logger.info("Live [%s] item [%s]: %s SF=%s voice %s %s strategies=%s", slug, ref, request.item_id,
@@ -772,11 +790,15 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
     try:
         if s.state == "ended" or s.end_requested:
             raise HTTPException(status_code=409, detail=f"live session {slug} has ended or is ending")
-        if not request.item_id or not request.fragment_id:
-            raise HTTPException(status_code=400, detail="item_id and fragment_id are required")
+        if not request.item_id:
+            raise HTTPException(status_code=400, detail="item_id is required")
+        if not request.fragment_id and not request.tts_path:
+            raise HTTPException(status_code=400, detail="fragment_id or tts_path is required")
+        if not request.fragment_id and request.voice_mode:
+            raise HTTPException(status_code=400, detail="voice_mode is given without fragment_id")
         if any(it.item_id == request.item_id for it in s.items):
             raise HTTPException(status_code=409, detail=f"item {request.item_id} was already appended")
-        if request.tts_path and request.voice_mode not in VOICE_MODES:
+        if request.fragment_id and request.tts_path and request.voice_mode not in VOICE_MODES:
             raise HTTPException(status_code=400,
                                 detail=f"voice_mode must be one of {', '.join(VOICE_MODES)} with tts_path")
         if request.voice_mode and not request.tts_path:
@@ -785,13 +807,13 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
             tts = security.tts_file(request.tts_path) if request.tts_path else None
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-        if not await run_in_threadpool(_hooks.fragment_exists, request.fragment_id):
+        if request.fragment_id and not await run_in_threadpool(_hooks.fragment_exists, request.fragment_id):
             raise HTTPException(status_code=400, detail=f"no original file for sound fragment {request.fragment_id}")
     except HTTPException as e:
         logger.warning("Live [%s] item [%s] %s refused: %s %s", slug, ref, request.item_id, e.status_code, e.detail)
         raise
     try:
-        genres, labels = await run_in_threadpool(_hooks.song_tags, request.fragment_id)
+        genres, labels = await run_in_threadpool(_hooks.song_tags, request.fragment_id) if request.fragment_id else ([], [])
     except Exception as e:
         # The playlist then lists the song without them, as aivox does.
         logger.warning("Live [%s] item [%s] %s: no genres or labels: %s", slug, ref, request.item_id, e)
