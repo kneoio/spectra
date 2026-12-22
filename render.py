@@ -447,6 +447,23 @@ def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, 
     return mix[start - before:start + n + after]
 
 
+def render_broadcast(plan: dict, path_a: str, path_c: str, out_path: str, stems: dict | None) -> float:
+    """Write the two originals around the live transition, returning C's entry in output seconds."""
+    bounds = transition_bounds(plan)
+    clip = transition_clip(plan, path_a, path_c, True, stems)
+    start = round(bounds["a_start_sec"] * RENDER_SR)
+    resume = round(bounds["c_resume_sec"] * RENDER_SR)
+    entry = round((plan["a"]["mix_start_sec"] + float(plan["c"].get("delay_sec", 0))) * RENDER_SR)
+    if not start <= entry < start + len(clip):
+        raise ValueError("incoming song outside the transition")
+    # Keep the live renderer's bounded time stretch. Only the transition needs processing.
+    with sf.SoundFile(out_path, "w", RENDER_SR, 2, subtype="PCM_16") as out:
+        out.write(load_audio(path_a)[:start])
+        out.write(limit_peaks(clip))
+        out.write(load_audio(path_c)[resume:])
+    return entry / RENDER_SR
+
+
 def render(plan: dict, path_a: str, path_c: str, out_path: str, keylock: bool = True, fmt: str = "wav",
            transition_only: bool = False, stems: dict | None = None) -> None:
     if transition_only:

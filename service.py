@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
 from mixer import GRID_SOURCES, camelot, plan_mix
-from render import BANDS, OUTPUT_FORMATS, render as render_mix, transition_bounds
+from render import BANDS, OUTPUT_FORMATS, render as render_mix, render_broadcast, transition_bounds
 import stems as stem_store
 from strategies import may_stem_blend, plan_transition
 from taste import Taste
@@ -814,6 +814,32 @@ def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, f
     return plan, stems
 
 
+@app.post("/mix/broadcast", dependencies=[Depends(security.mix_slot)])
+async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uuid.UUID = Form(...),
+                        x_request_id: str | None = Header(None)) -> FileResponse:
+    """Full WAV for aiVOX. X-Mix-C-Start-Sec is C's entry on the rendered timeline."""
+    a, c = str(fragment_a_id), str(fragment_c_id)
+    ref = _request_ref(x_request_id)
+    owned: list[str] = []
+    try:
+        path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
+        log = lambda step: logger.info("Broadcast [%s] %s", ref, step)
+        plan, stems = await run_in_threadpool(_live_plan, path_a, path_c, True, a, c, log)
+        fd, output = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        owned.append(output)
+        entry = await run_in_threadpool(render_broadcast, plan, path_a, path_c, output, stems)
+        response = FileResponse(output, media_type=MEDIA_TYPES["wav"], background=BackgroundTask(_cleanup, *owned),
+                                headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
+                                         "X-Mix-Strategy": str(plan.get("strategy", "classic"))})
+        owned.clear()  # response now owns the files
+        return response
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        _cleanup(*owned)
+
+
 live.setup(live.Hooks(
     fragment_exists=lambda fragment_id: bool(get_original_file_key(fragment_id)),
     resolve_file=lambda fragment_id: _resolve_file(fragment_id, None),
@@ -879,3 +905,42 @@ def analyze_track(request: AnalyzeRequest, background_tasks: BackgroundTasks) ->
     response."""
     background_tasks.add_task(_analyze_and_store, request.soundFragmentId, request.path)
     return {"status": "accepted", "soundFragmentId": request.soundFragmentId}
+
+
+@app.post("/mix/voice", dependencies=[Depends(security.mix_slot)])
+async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFile] = File(...),
+                    gains: list[float] = Form(...), fragment_a_id: uuid.UUID | None = Form(None),
+                    x_request_id: str | None = Header(None)) -> FileResponse:
+    """Ordered speech into C, or an optional opening and a voiced A-to-C transition."""
+    from dj import render_voice
+
+    if not 1 <= len(voices) <= 2 or len(gains) != len(voices) or any(not 0 < g < float("inf") for g in gains):
+        raise HTTPException(400, "expected one or two voices with positive gains")
+    owned = []
+    ref = _request_ref(x_request_id)
+    try:
+        paths = await _save_uploads(voices, owned)
+        c = str(fragment_c_id)
+        path_a = plan = stems = None
+        if fragment_a_id:
+            a = str(fragment_a_id)
+            path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
+            plan, stems = await run_in_threadpool(_live_plan, path_a, path_c, True, a, c,
+                                                  lambda step: logger.info("Voice [%s] %s", ref, step))
+        else:
+            path_c, temporary = await run_in_threadpool(_resolve_file, c, None)
+            if temporary:
+                owned.append(path_c)
+        fd, output = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        owned.append(output)
+        entry = await run_in_threadpool(render_voice, path_c, paths, gains, output, path_a, plan, stems)
+        response = FileResponse(output, media_type="audio/wav", background=BackgroundTask(_cleanup, *owned),
+                                headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
+                                         "X-Mix-Strategy": str((plan or {}).get("strategy", "intro"))})
+        owned.clear()
+        return response
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        _cleanup(*owned)

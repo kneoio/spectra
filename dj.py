@@ -111,7 +111,7 @@ def _voice_info(mode: str, start: float, voice: np.ndarray) -> dict:
 
 
 def _voiced_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, mode: str, keylock: bool,
-                       stems: dict | None, earliest_a_sec: float) -> tuple[np.ndarray, dict]:
+                       stems: dict | None, earliest_a_sec: float, gain: float = 1.0) -> tuple[np.ndarray, dict]:
     """The plan's transition with the voice laid into it (see the module doc),
     the clip widened into A (not before earliest_a_sec) and C where the voice
     needs more room than it has."""
@@ -127,14 +127,14 @@ def _voiced_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, 
     after = max(0.0, at + length + tail - bounds["duration_sec"] - before)
     clip = transition_clip(plan, path_a, path_c, keylock, stems, before, after)
     i, j = int(round(at * RENDER_SR)), int(round((at + length) * RENDER_SR))
-    voice = leveled(voice, loudness_db(clip[i:j]))
+    voice = leveled(voice, loudness_db(clip[i:j])) * gain
     out = _add(clip * duck_gain(len(clip), at, at + length)[:, None], voice, at)
     info = {"a_start_sec": round(bounds["a_start_sec"] - before, 3), "duration_sec": round(len(clip) / RENDER_SR, 3),
             "c_resume_sec": round(bounds["c_resume_sec"] + after, 3), "voice": _voice_info(mode, at, voice)}
     return out, info
 
 
-def _voice_then_c(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dict]:
+def _voice_then_c(c_audio: np.ndarray, voice: np.ndarray, gain: float = 1.0) -> tuple[np.ndarray, dict]:
     """The voice alone, then C coming in under its last words and rising once it
     has ended."""
     sr = RENDER_SR
@@ -145,7 +145,7 @@ def _voice_then_c(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, d
     c_gain = duck_gain(len(c_part), 0.0, length - c_at, from_start=True)
     fade_in = min(int(C_FADE_IN_SEC * sr), len(c_part))
     c_gain[:fade_in] *= np.linspace(0, 1, fade_in)
-    voice = leveled(voice, loudness_db(c_audio[:int(C_LOUDNESS_SEC * sr)]))
+    voice = leveled(voice, loudness_db(c_audio[:int(C_LOUDNESS_SEC * sr)])) * gain
     out = _add(np.zeros((int(round(total * sr)), 2)), voice, 0.0)
     c0 = int(round(c_at * sr))
     out[c0:c0 + len(c_part)] += (c_part * c_gain[:, None])[:len(out) - c0]
@@ -202,3 +202,39 @@ def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, vo
         c_audio = load_audio(path_c)
         clip, info = _voice_then_c(c_audio, voice) if voice_mode == "between" else _over_intro(c_audio, voice)
     return limit_peaks(clip), info
+
+
+def render_voice(path_c: str, paths: list[str], gains: list[float], output: str,
+                 path_a: str | None, plan: dict | None, stems: dict | None) -> float:
+    """One or two ordered voices. With two songs the last voice bridges them."""
+    import soundfile as sf
+
+    voices = [load_audio(path) for path in paths]
+    if any(not len(v) for v in voices):
+        raise ValueError("empty voice recording")
+    sr = RENDER_SR
+    with sf.SoundFile(output, "w", sr, 2, subtype="PCM_16") as out:
+        if path_a:
+            resume = 0
+            if len(voices) == 2:
+                opening, info = _voice_then_c(load_audio(path_a), voices[0], gains[0])
+                out.write(limit_peaks(opening))
+                resume = round(info["c_resume_sec"] * sr)
+            offset = out.tell() - resume
+            clip, info = _voiced_transition(plan, path_a, path_c, voices[-1], "over", True,
+                                            stems, resume / sr, gains[-1])
+            start = round(info["a_start_sec"] * sr)
+            if start < resume or info["voice"]["end_sec"] > info["duration_sec"]:
+                raise ValueError("songs too short for speech")
+            out.write(load_audio(path_a)[resume:start])
+            entry = offset / sr + plan["a"]["mix_start_sec"] + plan["c"].get("delay_sec", 0)
+        else:
+            c = load_audio(path_c)
+            if len(voices) == 2:
+                target = loudness_db(c[:int(C_LOUDNESS_SEC * sr)])
+                out.write(limit_peaks(leveled(voices[0], target) * gains[0]))
+            clip, info = _voice_then_c(c, voices[-1], gains[-1])
+            entry = out.tell() / sr + info["duration_sec"] - info["c_resume_sec"]
+        out.write(limit_peaks(clip))
+        out.write(load_audio(path_c)[round(info["c_resume_sec"] * sr):])
+    return entry
