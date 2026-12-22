@@ -67,3 +67,43 @@ class BroadcastTest(unittest.IsolatedAsyncioTestCase):
                         np.testing.assert_array_equal(audio[-sr:, 0], sf.read(song)[0][-sr:])
                     finally:
                         await response.background()
+
+    async def test_jingle_sequences(self):
+        from io import BytesIO
+        from fastapi import UploadFile
+
+        with tempfile.TemporaryDirectory() as folder:
+            sr = RENDER_SR
+            ids = [uuid.uuid4() for _ in range(4)]
+            paths = {}
+            for key, hz, frames in zip(ids, [220, 330, 440, 550], [sr, 4*sr, sr, sr//2]):
+                path = str(Path(folder) / f"{key}.wav")
+                sf.write(path, 0.1 * np.cos(2*np.pi*hz*np.arange(frames)/sr), sr)
+                paths[str(key)] = path
+            for bulletin, bed, intro in [(False, False, False), (False, False, True),
+                                          (True, False, False), (True, True, False), (True, True, True)]:
+                data = BytesIO()
+                sf.write(data, 0.1*np.cos(2*np.pi*660*np.arange(sr)/sr), sr, format="WAV")
+                data.seek(0)
+                upload = UploadFile(data, filename="opening.wav") if intro else None
+                with patch.object(service, "_resolve_file", side_effect=lambda key, _: (paths[key], False)):
+                    response = await service.jingle_mix(ids[0], ids[1], ids[2] if bulletin else None,
+                                                        ids[3] if bed else None, upload, 0.5, "test")
+                try:
+                    audio, rate = sf.read(response.path)
+                    self.assertEqual(rate, sr)
+                    offset = sr if bulletin and intro else 0
+                    np.testing.assert_array_equal(audio[offset:offset+sr, 0], sf.read(paths[str(ids[0])])[0])
+                    if bulletin:
+                        self.assertEqual(len(audio), offset + 6*sr)
+                        middle = audio[offset+2*sr:offset+3*sr, 0]
+                        spectrum = np.abs(np.fft.rfft(middle)) * 2 / sr
+                        self.assertAlmostEqual(spectrum[330], 0.1, delta=0.001)
+                        self.assertAlmostEqual(spectrum[550], 0.032 if bed else 0, delta=0.003)
+                        if intro:
+                            self.assertAlmostEqual(audio[0, 0], 0.05, delta=0.001)
+                    last = ids[2] if bulletin else ids[1]
+                    np.testing.assert_array_equal(audio[-sr:, 0], sf.read(paths[str(last)])[0][-sr:])
+                finally:
+                    await response.background()
+                self.assertFalse(Path(response.path).exists())

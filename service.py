@@ -944,3 +944,39 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
         raise HTTPException(400, str(exc)) from exc
     finally:
         _cleanup(*owned)
+
+
+@app.post("/mix/jingle", dependencies=[Depends(security.mix_slot)])
+async def jingle_mix(jingle_id: uuid.UUID = Form(...), content_id: uuid.UUID = Form(...),
+                     outro_id: uuid.UUID | None = Form(None), background_id: uuid.UUID | None = Form(None),
+                     intro: UploadFile | None = File(None), gain: float = Form(1.0, gt=0, allow_inf_nan=False),
+                     x_request_id: str | None = Header(None)) -> FileResponse:
+    """One playlist item. An outro identifies a bulletin, otherwise content is a song."""
+    from dj import render_jingle
+
+    if background_id and not outro_id:
+        raise HTTPException(400, "background requires an outro")
+    owned = []
+    try:
+        sources = []
+        for fragment in (jingle_id, content_id, outro_id, background_id):
+            path = None
+            if fragment:
+                path, temporary = await run_in_threadpool(_resolve_file, str(fragment), None)
+                if temporary:
+                    owned.append(path)
+            sources.append(path)
+        voice = (await _save_uploads([intro], owned))[0] if intro else None
+        fd, output = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        owned.append(output)
+        await run_in_threadpool(render_jingle, *sources, voice, gain, output)
+        response = FileResponse(output, media_type="audio/wav", background=BackgroundTask(_cleanup, *owned),
+                                headers={"X-Mix-C-Start-Sec": "0", "X-Request-Id": _request_ref(x_request_id),
+                                         "X-Mix-Strategy": "bulletin" if outro_id else "jingle"})
+        owned.clear()
+        return response
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        _cleanup(*owned)

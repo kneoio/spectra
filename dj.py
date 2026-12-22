@@ -238,3 +238,43 @@ def render_voice(path_c: str, paths: list[str], gains: list[float], output: str,
         out.write(limit_peaks(clip))
         out.write(load_audio(path_c)[round(info["c_resume_sec"] * sr):])
     return entry
+
+
+def _trimmed(path: str) -> np.ndarray:
+    """Remove quiet edges at the same -40 dB threshold as aiVOX."""
+    audio = load_audio(path)
+    active = np.flatnonzero(np.max(np.abs(audio), axis=1) > 0.01)
+    if not len(active):
+        raise ValueError("silent jingle input")
+    return audio[active[0]:active[-1] + 1]
+
+
+def render_jingle(jingle: str, content: str, outro: str | None, background: str | None,
+                  intro: str | None, gain: float, output: str) -> None:
+    """Filler followed by a song, or a spoken bulletin between two jingles."""
+    import soundfile as sf
+
+    with sf.SoundFile(output, "w", RENDER_SR, 2, subtype="PCM_16") as out:
+        if intro and outro:
+            out.write(limit_peaks(load_audio(intro) * gain))
+        out.write(_trimmed(jingle))
+        main = _trimmed(content)
+        if not outro:
+            if intro:
+                opening, info = _voice_then_c(main, _trimmed(intro), gain)
+                out.write(limit_peaks(opening))
+                main = main[round(info["c_resume_sec"] * RENDER_SR):]
+            out.write(main)
+            return
+        if background:
+            bed = _trimmed(background)
+            # Match the bed to the speech before ducking it for the whole bulletin.
+            bed = leveled(bed, loudness_db(main))
+            bed = np.tile(bed, ((len(main) + len(bed) - 1) // len(bed), 1))[:len(main)]
+            fade = min(RENDER_SR // 10, len(main) // 2)
+            if fade:
+                bed[:fade] *= np.linspace(0, 1, fade)[:, None]
+                bed[-fade:] *= np.linspace(1, 0, fade)[:, None]
+            main = limit_peaks(main + bed * 10 ** (DUCK_DB / 20))
+        out.write(main)
+        out.write(_trimmed(outro))
