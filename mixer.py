@@ -52,6 +52,7 @@ FLUX_FLOOR_DB = 75.0  # deep, so drums that fade out still count as drums
 class Strategy(StrEnum):
     """How a transition is mixed. The values are part of the API."""
     CROSSFADE = "crossfade"
+    DJ_BLEND = "dj_blend"
     BEAT_MATCH = "beat_match"
     KICK_HOLD = "kick_hold"
     BASS_HOLD = "bass_hold"
@@ -239,9 +240,20 @@ def keyframer(a_in: float, c_in: float, rate: float):
     return kf
 
 
+def swap_points(at: float, ramp: float, incoming_db: float = MUTE_DB):
+    """Time, outgoing dB and incoming dB for a bass or drum handoff."""
+    # Interpolating directly from 0 to -60 dB mutes both kicks at the handoff.
+    # Cross in amplitude so coherent bass doesn't peak at the midpoint either.
+    initial = 0 if incoming_db <= MUTE_DB else 10 ** (incoming_db / 20)
+    for f in np.linspace(0, 1, 17):
+        incoming = initial + (1 - initial) * f
+        yield at + (2 * f - 1) * ramp, 20 * np.log10(max(1 - f, 1e-6)), 20 * np.log10(max(incoming, 1e-6))
+
+
 def bass_swap(kf, at: float, ramp: float, length: float) -> list[dict]:
     """A's band at full level until `at`, then C's, switched over 2 * ramp."""
-    return [kf(0, 0, MUTE_DB), kf(at - ramp, 0, MUTE_DB), kf(at + ramp, MUTE_DB, 0), kf(length, MUTE_DB, 0)]
+    swap = [kf(*point) for point in swap_points(at, ramp)]
+    return [kf(0, 0, MUTE_DB), *swap, kf(length, MUTE_DB, 0)]
 
 
 def _fade_frames(start: float, end: float, length: float, side: str) -> list[tuple[float, float]]:
@@ -420,11 +432,13 @@ def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat:
 
 
 def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float = MAX_TEMPO_SHIFT,
-             vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None) -> dict:
+             vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None, *,
+             dj_seconds: float | None = None) -> dict:
     """The classic mix: the beat-aligned overlap (8 to 64 beats) where the low ends
     of A and C clash least, both starting on a downbeat where their bars are
     known, C's tempo matched to A's where it is close enough. vocals_a and
-    vocals_c (analysis.vocal_segments) keep the voices from meeting."""
+    vocals_c (analysis.vocal_segments) keep the voices from meeting. For an
+    on-air DJ, reserve space for the actual speech and prefer instrumental bars."""
     if grid not in GRID_SOURCES:
         raise ValueError(f"grid must be one of {GRID_SOURCES}, got {grid!r}")
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
@@ -442,8 +456,17 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
         c_entries = np.array([c_start])
 
     candidates = []
-    for n_beats in OVERLAP_BEATS:
+    # Finish the last word one bar before the end. Leave enough room to duck
+    # before the first syllable and bring the music back before the splice.
+    bar = BEATS_PER_BAR * beat
+    release = max(bar, 1.75)
+    for n_beats in (OVERLAP_BEATS if dj_seconds is None else range(8, 33, BEATS_PER_BAR)):
         length = n_beats * beat
+        if dj_seconds is not None:
+            at = length - release - dj_seconds
+            if at < 0.75 or at > 0.75 + 2 * bar:
+                continue
+            spoken = at + np.arange(0, dj_seconds, VOCAL_STEP_SEC)
         for c_in in c_entries:
             c_out = c_in + length * rate
             if c_out > c.times[-1] or (rate != 1.0 and c_out > c.duration - C_END_MARGIN_SEC):
@@ -452,6 +475,10 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
                 if a_in + length > a_end + a.hop:
                     continue
                 score = _score(a, c, float(a_in), float(c_in), length, rate, a_end)
+                if dj_seconds is not None:
+                    singing = a.voiced(a_in + spoken) | c.voiced(c_in + spoken * rate)
+                    score["dj_vocal_overlap"] = float(singing.mean())
+                    score["total"] += 2 * score["dj_vocal_overlap"] + 0.05 * at / bar
                 candidates.append((score, float(a_in), float(c_in), n_beats))
     if not candidates:
         raise ValueError("segments too short for any beat-aligned overlap")
@@ -459,9 +486,14 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
     candidates.sort(key=lambda x: x[0]["total"])
     score, a_in, c_in, n_beats = candidates[0]
     length = n_beats * beat
+    automation = _automation(a, c, a_in, c_in, rate, beat, n_beats)
     strategy = Strategy.BEAT_MATCH if tempo_matched else Strategy.CROSSFADE
-    return build_plan(
-        strategy, a, c, a_in, c_in, rate, length, n_beats, _automation(a, c, a_in, c_in, rate, beat, n_beats),
+    if dj_seconds is not None:
+        strategy = Strategy.DJ_BLEND
+        # Hand over the low end on the final bar as the DJ finishes.
+        automation["low"] = bass_swap(keyframer(a_in, c_in, rate), length - bar, beat / 8, length)
+    plan = build_plan(
+        strategy, a, c, a_in, c_in, rate, length, n_beats, automation,
         matched=tempo_matched, gain=score["c_gain_db"], grid_a=a_grid_info, grid_c=c_grid_info,
         score={k: round(v, 4) for k, v in score.items() if k != "c_gain_db"},
         alternatives=[
@@ -474,3 +506,7 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
             for s, ai, ci, nb in candidates[1:1 + ALTERNATIVES]
         ],
     )
+    if dj_seconds is not None:
+        plan["dj_start_sec"] = round(length - release - dj_seconds, 3)
+        plan["dj_duration_sec"] = dj_seconds
+    return plan

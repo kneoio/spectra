@@ -16,7 +16,7 @@ The stream:
   the player is estimated to be (wall time since its first fetch, never past
   what it has fetched). So a paused player pauses the show, and a few seconds
   only are ever encoded but not yet fetched.
-- The last HOLD_SEC of the current song are held back until the next item
+- Up to HOLD_SEC of the current song are held back until the next item
   is known: its transition replaces that tail. When the stream reaches the
   held tail while the next item's transition is still rendering, it waits for
   it. When it reaches it with no next item, the song plays to its end, the
@@ -56,14 +56,17 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import security
-from dj import C_LOUDNESS_SEC, VOICE_MODES, dj_clip, loudness_db, voice_clip
-from render import FFMPEG_PATH, RENDER_SR, load_audio
+from dj import C_LOUDNESS_SEC, MAX_BLEND_SEC, VOICE_MODES, dj_clip, intro_clip, live_bridge, loudness_db, voice_clip
+from render import FFMPEG_PATH, RENDER_SR, limit_peaks, load_audio
 
 SR = RENDER_SR
 CHUNK_SEC = 2
 LIST_SIZE = 8
 LEAD_SEC = 8.0
 HOLD_SEC = 40.0
+# Keep expensive effects and storage lookups away from the playback deadline.
+ADVANCED_LEAD_SEC = 12.0
+PLAN_LEAD_SEC = 5.0
 FADE_OUT_SEC = 0.4
 IDLE_SEC = 120.0
 PAUSE_MAX_SEC = 900.0
@@ -73,6 +76,12 @@ TICK_SEC = 0.2
 WRITE_BLOCK = SR // 2
 ENCODER_CLOSE_TIMEOUT_SEC = 15.0
 AAC_BITRATE = "160k"
+# Catch intersample peaks on the continuous stream, including unprocessed song
+# bodies. Leave room for AAC synthesis and compensate the limiter's lookahead
+# so HLS tags stay on the original PCM timeline.
+AAC_CEILING_DB = -4.5
+AAC_FILTER = (f"aresample={SR * 4},alimiter=limit={10 ** (AAC_CEILING_DB / 20):.6f}:"
+              f"attack=10:release=100:level=0:latency=1,aresample={SR}")
 LIVE_DIR = os.environ.get("SPECTRA_LIVE_DIR", os.path.join(tempfile.gettempdir(), "spectra_live"))
 PLAYLIST = "index.m3u8"
 SLUG_RE = re.compile(r"[A-Za-z0-9_-]{8,128}")
@@ -89,7 +98,7 @@ class Hooks:
     """What the live engine takes from the service: whether a sound fragment
     has an original file, the original as a local file (path, is_temp), and the
     plan of a transition (plan, stems) for (path_a, path_c, strategies,
-    fragment_a_id, fragment_c_id, log), and the song's (genres, labels) by name."""
+    fragment_a_id, fragment_c_id, log, dj_seconds, deadline), and the song tags."""
     fragment_exists: Callable[[str], bool]
     resolve_file: Callable[[str], tuple[str, bool]]
     plan: Callable[..., tuple[dict, dict | None]]
@@ -105,6 +114,8 @@ def setup(hooks: Hooks) -> None:
 
 
 def _int16(x: np.ndarray) -> np.ndarray:
+    if x.size and (x.max() > 1 or x.min() < -1):
+        x = limit_peaks(x)
     return np.clip(np.round(x * 32767.0), -32768, 32767).astype(np.int16)
 
 
@@ -167,6 +178,7 @@ class Session:
     cur: Item | None = None
     pos: int = 0  # next sample of cur's song to write
     limit: int = 0  # cur's body is written up to here; < len while its tail is held
+    startup_wait: float | None = None  # monotonic time when a very short intro first needed a successor
     produced: int = 0  # samples written to the encoder(s)
     marks: list = field(default_factory=list)  # (stream sec, item_id) where each item's audio starts
     last_item: str | None = None
@@ -187,7 +199,12 @@ class Session:
     # --- the timeline --------------------------------------------------
 
     def _hold(self, item: Item, start: int) -> int:
-        return max(start, len(item.audio) - int(HOLD_SEC * SR))
+        # Leave room to poll the producer after the initial encoder burst.
+        # A previous transition may already have used much of a short song.
+        remaining = len(item.audio) - start
+        lead = round((LEAD_SEC + PLAN_LEAD_SEC) * SR)
+        reserve = min(round(HOLD_SEC * SR), remaining // 2, max(CHUNK_SEC * SR, remaining - lead))
+        return len(item.audio) - reserve
 
     def _make_current(self, item: Item) -> None:
         if item.clip is not None and len(item.clip):
@@ -195,6 +212,7 @@ class Session:
         item.clip = None
         item.state = "playing"
         self.cur = item
+        self.startup_wait = None
         self.pos = item.c_resume
         self.limit = self._hold(item, self.pos)
 
@@ -225,9 +243,9 @@ class Session:
                 if self.limit < len(cur.audio):  # at the held tail
                     head = self.pending[0] if self.pending else None
                     if head is None:
-                        logger.info("Live [%s] no next item at the end of %s: it plays to its end", self.slug,
-                                    cur.item_id)
-                        self.limit = len(cur.audio)
+                        # Only commit this block. A late append can still mix
+                        # into the part of the tail we haven't sent to FFmpeg.
+                        self.limit = min(self.pos + n, len(cur.audio))
                         continue
                     if head.state == "ready" and head.from_item == cur.item_id:
                         self.pending.pop(0)
@@ -264,9 +282,8 @@ class Session:
         return n / SR
 
     def _due_sec(self) -> float | None:
-        """With no next item: seconds of play until the current song's tail is
-        committed; an item appended later starts after the song's end, without
-        a transition."""
+        """Seconds to the preferred transition deadline. Zero means append
+        immediately while there is still uncommitted audio."""
         cur = self.cur
         if cur is None or self.pending or self.limit >= len(cur.audio):
             return None
@@ -315,12 +332,11 @@ class Session:
             item.release()
             return
         if a_item is not None:
-            if self.cur is not a_item:
-                self._fail(item, f"the stream left {a_item.item_id} before the transition was ready")
-                return
-            if item.a_start < self.pos:
-                self._fail(item, f"the transition starts at {item.a_start / SR:.1f}s of {a_item.item_id}, "
-                                 f"which has already been streamed up to {self.pos / SR:.1f}s")
+            if self.cur is not a_item or item.a_start < self.pos:
+                # Never replay a tail that has already gone to the encoder.
+                logger.warning("Live [%s] missed transition into %s, requeuing", self.slug, item.item_id)
+                item.release()
+                item.state = "queued"
                 return
             self.limit = item.a_start
         item.state = "ready"
@@ -335,23 +351,65 @@ class Session:
             item.length_sec = len(item.clip) / SR
             return
         item.path, item.is_temp = _hooks.resolve_file(item.fragment_id)
-        plan, stems = None, None
-        log = lambda step: logger.info("Live [%s] %s: %s", self.slug, item.item_id, step)  # noqa: E731
-        if a_item is not None:
-            plan, stems = _hooks.plan(a_item.path, item.path, item.strategies, a_item.fragment_id,
-                                      item.fragment_id, log)
-        clip, info = dj_clip(item.path, a_item.path if a_item else None, plan, item.tts_path, item.voice_mode,
-                             True, stems, earliest_sec)
-        audio = _int16(load_audio(item.path))
-        item.c_resume = int(round(info["c_resume_sec"] * SR))
-        if item.c_resume > len(audio):
-            raise ValueError(f"the song is shorter ({len(audio) / SR:.1f}s) than its intro")
-        if a_item is not None:
-            item.a_start = int(round(info["a_start_sec"] * SR))
-            if plan is not None:
-                info = {**info, "strategy": plan["strategy"]}
-        item.clip, item.audio, item.info = _int16(clip), audio, info
-        item.length_sec = (len(item.clip) + len(audio) - item.c_resume) / SR
+        audio = load_audio(item.path)
+        if not len(audio):
+            raise ValueError("empty song")
+        if not np.isfinite(audio).all():
+            raise ValueError("invalid song samples")
+        voice = None
+        if item.tts_path:
+            try:
+                voice = load_audio(item.tts_path)
+                if not voice.any() or not np.isfinite(voice).all():
+                    raise ValueError("invalid DJ recording")
+            except (ValueError, RuntimeError, OSError) as exc:
+                logger.warning("Live [%s] %s: unavailable DJ recording, keeping song: %s", self.slug, item.item_id, exc)
+                voice = None
+        item.audio = _int16(audio)
+        if a_item is None:
+            clip, info = intro_clip(audio, voice, item.voice_mode)
+        else:
+            del audio  # do not hold a full floating-point copy through the render
+            clip, info = self._transition(a_item, item, earliest_sec, voice)
+            item.a_start = round(info["a_start_sec"] * SR)
+        item.c_resume = round(info["c_resume_sec"] * SR)
+        item.clip, item.info = _int16(clip), info
+        item.length_sec = (len(item.clip) + len(item.audio) - item.c_resume) / SR
+
+    def _transition(self, previous: Item, item: Item, earliest_sec: float,
+                    voice: np.ndarray | None) -> tuple[np.ndarray, dict]:
+        """Speech takes priority over effects. If the planned transition no
+        longer fits the songs or the clock, keep both the song and the DJ."""
+        tail = previous.audio
+        earliest = round(earliest_sec * SR)
+        seconds = len(voice) / SR if voice is not None else None
+        budget = (self.produced + self.limit - self.pos) / SR - self.clock
+        if budget >= PLAN_LEAD_SEC and (seconds is None or seconds <= MAX_BLEND_SEC):
+            advanced = voice is None and item.strategies and budget >= ADVANCED_LEAD_SEC
+            dj_seconds = seconds if item.voice_mode == "over" else None
+
+            def log(msg: str) -> None:
+                logger.info("Live [%s] %s: %s", self.slug, item.item_id, msg)
+
+            try:
+                deadline = time.monotonic() + budget
+                plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
+                                          item.fragment_id, log, dj_seconds, deadline)
+                if deadline - time.monotonic() < CHUNK_SEC:
+                    raise ValueError("less than one chunk left after planning")
+                clip, info = dj_clip(item.path, previous.path, plan, voice_mode=item.voice_mode, voice=voice,
+                                     stems=stems, earliest_a_sec=earliest_sec)
+                if not (earliest <= round(info["a_start_sec"] * SR) < len(tail)
+                        and 0 <= round(info["c_resume_sec"] * SR) <= len(item.audio)
+                        and len(clip) == round(info["duration_sec"] * SR) > 0 and np.isfinite(clip).all()):
+                    raise ValueError("transition does not fit the remaining audio")
+                return clip, {**info, "strategy": plan["strategy"]}
+            except Exception as e:
+                # Analysis, cached stems and external DSP are optional. Both
+                # sources have already decoded, so they can play without them.
+                logger.warning("Live [%s] %s: using simple transition: %s", self.slug, item.item_id, e)
+        head = item.audio[:round(C_LOUDNESS_SEC * SR)].astype(float) / 32767
+        return live_bridge(tail, head, earliest, voice)
 
     def _fail(self, item: Item, error: str) -> None:
         item.state = "failed"
@@ -372,7 +430,8 @@ class Session:
         if os.path.exists(self._playlist()):
             flags += "+append_list"  # continues the numbering, marked #EXT-X-DISCONTINUITY
         args = [FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(SR), "-ac", "2",
-                "-i", "pipe:0", "-c:a", "aac", "-b:a", AAC_BITRATE, "-f", "hls", "-hls_time", str(CHUNK_SEC),
+                "-i", "pipe:0", "-af", AAC_FILTER, "-c:a", "aac", "-b:a", AAC_BITRATE,
+                "-f", "hls", "-hls_time", str(CHUNK_SEC),
                 "-hls_list_size", str(LIST_SIZE), "-hls_flags", flags,
                 "-hls_segment_filename", os.path.join(self.dir, "seg_%06d.ts"), self._playlist()]
         self.proc_log = open(os.path.join(self.dir, "ffmpeg.log"), "ab")
@@ -587,6 +646,21 @@ class Session:
                                 "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             await self.finish("error")
 
+    def _keep_tail(self) -> bool:
+        """Give the producer a poll to supply the next item without starving
+        playback. At startup a tiny first track may not fill even one chunk,
+        so bound its wait by wall time, independent of fetches."""
+        if self.pending or self.end_requested or self.pieces or self.cur is None or self.pos < self.limit:
+            return False
+        if not 0 < len(self.cur.audio) - self.pos <= CHUNK_SEC * SR:
+            return False
+        if self.fetched_end > 0:
+            return self.produced / SR - self.clock >= PLAN_LEAD_SEC
+        now = time.monotonic()
+        if self.startup_wait is None:
+            self.startup_wait = now
+        return now - self.startup_wait < PLAN_LEAD_SEC
+
     async def _tick(self, dt: float) -> None:
         if self.proc is not None:
             self.scan()
@@ -594,7 +668,7 @@ class Session:
             self.clock = min(self.clock + dt, self.fetched_end)
         self._advance()
         need = int((self.clock + LEAD_SEC) * SR) - self.produced
-        while need > 0:
+        while need > 0 and not self._keep_tail():
             taken = self._take(min(need, WRITE_BLOCK))
             if taken is None:
                 break

@@ -30,7 +30,7 @@ from dsp import ramp_time
 from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MUTE_DB,
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
                    _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
-                   two_fades,
+                   swap_points, two_fades,
                    vocal_share)
 from render import RENDER_SR, STEMS
 from taste import Taste
@@ -339,13 +339,14 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
         return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.cos(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
 
     end = [(total, MUTE_DB)]
-    out_at_swap = [(0, 0), (at_swap - fade, 0), (at_swap + fade, MUTE_DB)] + end
-    in_at_swap = [(0, MUTE_DB), (at_swap - fade, MUTE_DB), (at_swap + fade, 0), (total, 0)]
+    handoff = list(swap_points(at_swap, fade))
+    out_at_swap = [(0, 0)] + [(s, a_db) for s, a_db, _ in handoff] + end
+    in_at_swap = [(0, MUTE_DB)] + [(s, c_db) for s, _, c_db in handoff] + [(total, 0)]
     if loop:
         # C's drums join under A's while A's bars come round again.
         c_drums = ([(0, MUTE_DB), (t(swap), MUTE_DB)] + fade_in(t(swap), t(swap) + BEATS_PER_BAR * beat,
                                                                  EXTEND_C_DRUMS_DB)
-                   + [(at_swap - fade, EXTEND_C_DRUMS_DB), (at_swap + fade, 0), (total, 0)])
+                   + [(s, gain) for s, _, gain in swap_points(at_swap, fade, EXTEND_C_DRUMS_DB)] + [(total, 0)])
     else:
         c_drums = in_at_swap
     stem_automation = {

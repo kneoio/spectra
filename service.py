@@ -321,17 +321,17 @@ def _get_analysis(analysis_id: str) -> MixAnalysis:
     return analysis
 
 
-def _transition_info(plan: dict, a_offset_sec: float, c_offset_sec: float) -> dict:
+def _transition_info(plan: dict, a_offset_sec: float, c_offset_sec: float, keylock: bool = True) -> dict:
     """The plan's transition clip bounds in positions of the full songs when A and C
     are excerpts starting at a_offset_sec / c_offset_sec of them."""
-    info = transition_bounds(plan)
+    info = transition_bounds(plan, keylock=keylock)
     if "strategy" in plan:
         info["strategy"] = plan["strategy"]
         info["strategy_name"] = plan["strategy_name"]
     if "decision" in plan:
         info["decision"] = plan["decision"]
-    info["a_start_sec"] = round(info["a_start_sec"] + a_offset_sec, 3)
-    info["c_resume_sec"] = round(info["c_resume_sec"] + c_offset_sec, 3)
+    info["a_start_sec"] = info["a_start_sec"] + a_offset_sec
+    info["c_resume_sec"] = info["c_resume_sec"] + c_offset_sec
     return info
 
 
@@ -438,7 +438,8 @@ def _stems_for(fragment_a_id: str | None, fragment_c_id: str | None, path_a: str
 
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
-              get_stems: Callable[[], dict | None] | None = None) -> tuple[dict, dict | None]:
+              get_stems: Callable[[], dict | None] | None = None, *,
+              dj_seconds: float | None = None) -> tuple[dict, dict | None]:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
@@ -486,7 +487,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
                                note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"])
     else:
-        plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c)
+        plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c, dj_seconds=dj_seconds)
     return _absolutize_plan(plan, map_a["segment_offset_sec"]), stems
 
 
@@ -590,7 +591,7 @@ async def mix_tracks(
                                                       transition_only, log_step, get_stems)
             logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
-                mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec)
+                mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec, keylock)
             await run_in_threadpool(render_mix, mix_plan, path_a, path_c, tmp_out, keylock, format, transition_only,
                                     stems)
 
@@ -660,7 +661,7 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
             job.plan, stems = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
                                                       use_strategies, progress, get_stems)
             if transition_only:
-                job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec)
+                job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec, keylock)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")
             await run_in_threadpool(render_mix, job.plan, tmp_a, tmp_c, tmp_out, keylock, fmt, transition_only, stems)
         job.result_path = tmp_out
@@ -814,6 +815,18 @@ def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, f
     return plan, stems
 
 
+def _render_pair(path_a: str, path_c: str, a: str, c: str, log: Callable[[str], None],
+                 render_pair: Callable, fallback: str) -> tuple[float, str]:
+    """Retry the same sources without analysis or effects. The renderer
+    reopens its temporary output from scratch, including any opening speech."""
+    try:
+        plan, stems = _live_plan(path_a, path_c, True, a, c, log)
+        return render_pair(plan, stems), plan.get("strategy", "classic")
+    except Exception as exc:
+        log(f"using {fallback} after transition failure: {exc}")
+    return render_pair(None, None), fallback
+
+
 @app.post("/mix/broadcast", dependencies=[Depends(security.mix_slot)])
 async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uuid.UUID = Form(...),
                         x_request_id: str | None = Header(None)) -> FileResponse:
@@ -824,14 +837,15 @@ async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uui
     try:
         path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
         log = lambda step: logger.info("Broadcast [%s] %s", ref, step)
-        plan, stems = await run_in_threadpool(_live_plan, path_a, path_c, True, a, c, log)
         fd, output = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         owned.append(output)
-        entry = await run_in_threadpool(render_broadcast, plan, path_a, path_c, output, stems)
+        entry, strategy = await run_in_threadpool(
+            _render_pair, path_a, path_c, a, c, log,
+            lambda plan, stems: render_broadcast(plan, path_a, path_c, output, stems), "crossfade")
         response = FileResponse(output, media_type=MEDIA_TYPES["wav"], background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
-                                         "X-Mix-Strategy": str(plan.get("strategy", "classic"))})
+                                         "X-Mix-Strategy": str(strategy)})
         owned.clear()  # response now owns the files
         return response
     except (ValueError, RuntimeError) as exc:
@@ -840,10 +854,30 @@ async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uui
         _cleanup(*owned)
 
 
+def _party_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, fragment_c_id: str,
+                log: Callable[[str], None], dj_seconds: float | None, deadline: float) -> tuple[dict, dict | None]:
+    """Only live HLS has a playback deadline. Never separate stems on this path."""
+    def cached():
+        if deadline - time.monotonic() < live.ADVANCED_LEAD_SEC:
+            return None
+        a = stem_store.stored_edge(fragment_a_id, "tail")
+        if not a or deadline - time.monotonic() < live.ADVANCED_LEAD_SEC:
+            return None
+        c = stem_store.stored_edge(fragment_c_id, "head")
+        return {"a": a, "c": c} if c else None
+
+    plan, stems = _plan_for(path_a, path_c, None, None, DEFAULT_MIX_SECONDS, DEFAULT_MIX_GRID,
+                            strategies and dj_seconds is None, log, cached, dj_seconds=dj_seconds)
+    if dj_seconds is not None and plan["score"]["dj_vocal_overlap"] > 0:
+        stems = cached()
+    log(f"planned: {_plan_summary(plan)}")
+    return plan, stems
+
+
 live.setup(live.Hooks(
     fragment_exists=lambda fragment_id: bool(get_original_file_key(fragment_id)),
     resolve_file=lambda fragment_id: _resolve_file(fragment_id, None),
-    plan=lambda *args: _live_plan(*args),
+    plan=_party_plan,
     song_tags=get_song_tags,
 ))
 app.include_router(live.router)
@@ -921,23 +955,24 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
     try:
         paths = await _save_uploads(voices, owned)
         c = str(fragment_c_id)
-        path_a = plan = stems = None
+        fd, output = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        owned.append(output)
         if fragment_a_id:
             a = str(fragment_a_id)
             path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
-            plan, stems = await run_in_threadpool(_live_plan, path_a, path_c, True, a, c,
-                                                  lambda step: logger.info("Voice [%s] %s", ref, step))
+            entry, strategy = await run_in_threadpool(
+                _render_pair, path_a, path_c, a, c, lambda step: logger.info("Voice [%s] %s", ref, step),
+                lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems), "dj_bridge")
         else:
             path_c, temporary = await run_in_threadpool(_resolve_file, c, None)
             if temporary:
                 owned.append(path_c)
-        fd, output = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-        owned.append(output)
-        entry = await run_in_threadpool(render_voice, path_c, paths, gains, output, path_a, plan, stems)
+            entry = await run_in_threadpool(render_voice, path_c, paths, gains, output, None, None, None)
+            strategy = "intro"
         response = FileResponse(output, media_type="audio/wav", background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
-                                         "X-Mix-Strategy": str((plan or {}).get("strategy", "intro"))})
+                                         "X-Mix-Strategy": str(strategy)})
         owned.clear()
         return response
     except (ValueError, RuntimeError, FileNotFoundError) as exc:

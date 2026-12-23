@@ -157,7 +157,7 @@ def make_and_store(sound_fragment_id: str, path: str, edges: tuple[str, ...] = E
     return made
 
 
-def load(sound_fragment_id: str) -> dict[str, EdgeStems]:
+def load(sound_fragment_id: str, only_edge: str | None = None) -> dict[str, EdgeStems]:
     """The stored stems of a sound fragment, per edge that has all four."""
     found: dict[str, dict] = {}
     for row in get_stem_files(sound_fragment_id):
@@ -167,6 +167,8 @@ def load(sound_fragment_id: str) -> dict[str, EdgeStems]:
             found.setdefault(edge, {"start": float(start), "keys": {}})["keys"][name] = row["file_key"]
     out = {}
     for edge, info in found.items():
+        if only_edge and only_edge != edge:
+            continue
         if set(info["keys"]) != set(STEMS):
             continue
         parts = {}
@@ -179,6 +181,15 @@ def load(sound_fragment_id: str) -> dict[str, EdgeStems]:
         n = min(len(p) for p in parts.values())
         out[edge] = EdgeStems(info["start"], {name: p[:n] for name, p in parts.items()})
     return out
+
+
+def stored_edge(sound_fragment_id: str, edge: str) -> EdgeStems | None:
+    """Live shows can reuse an existing edge, never run Demucs on the clock."""
+    try:
+        return load(sound_fragment_id, edge).get(edge)
+    except Exception as e:
+        logger.warning("Cannot reuse stored %s of SF=%s: %s", edge, sound_fragment_id, e)
+        return None
 
 
 def for_mix(sound_fragment_id: str, path: str, edge: str, progress=lambda step: None) -> EdgeStems | None:

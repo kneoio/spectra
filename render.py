@@ -29,6 +29,7 @@ OPUS_SR = 48000
 OUTPUT_FORMATS = ("opus", "wav")
 MUTE_DB = -60.0
 PEAK_TARGET_DBFS = -0.3
+OPUS_CEILING_DB = -3.5
 LIMITER_WINDOW_SEC = 0.02
 RAMP_SUBSEGMENTS = 8
 JOIN_SEC = 0.02
@@ -149,12 +150,25 @@ def _expand_ramp_segments(segments: list[tuple[float, float, float, float]]) -> 
     return expanded
 
 
+def _piece_frames(c0: float, c1: float, rate: float, sr: int, keylock: bool) -> int:
+    if keylock or rate == 1.0:
+        source = round(c1 * sr) - round(c0 * sr)
+        if source <= 0 or abs(rate - 1.0) < RATE_EPSILON:
+            return max(0, source)
+    return max(1 if keylock else 0, round((c1 - c0) / rate * sr))
+
+
 def _warp_resample(c_audio: np.ndarray, sr: int, segments: list[tuple[float, float, float]]) -> np.ndarray:
     src = np.arange(len(c_audio))
     chunks = []
     for c0, c1, rate in segments:
-        n = int(round((c1 - c0) / rate * sr))
+        n = _piece_frames(c0, c1, rate, sr, False)
         if n <= 0:
+            continue
+        if rate == 1.0:
+            # Resume on an integer source frame even when the last tempo
+            # point corresponds to a fractional sample.
+            chunks.append(c_audio[round(c0 * sr):round(c1 * sr)])
             continue
         pos = c0 * sr + rate * np.arange(n)
         chunks.append(np.stack([np.interp(pos, src, c_audio[:, ch]) for ch in range(c_audio.shape[1])], axis=1))
@@ -167,7 +181,7 @@ def _warp_keylock(c_audio: np.ndarray, sr: int, segments: list[tuple[float, floa
     fade ends at the boundary, so a piece at rate 1.0 is the original from there on."""
     out = np.zeros((0, c_audio.shape[1]))
     for c0, c1, rate in segments:
-        target_n = max(int(round((c1 - c0) / rate * sr)), 1)
+        target_n = _piece_frames(c0, c1, rate, sr, True)
         s0, s1 = int(round(c0 * sr)), min(int(round(c1 * sr)), len(c_audio))
         if s1 <= s0:
             continue
@@ -311,6 +325,21 @@ C_CLIP_MARGIN_SEC = 10.0
 SHAPE_LEAD_SEC = 8.0
 
 
+def _instrumental_window(audio: np.ndarray, stems, start: float, length: float) -> None:
+    """Fade to the instrumental stems just for the DJ's words. Work in
+    source time before warping, so the bed and original stay aligned."""
+    sr = RENDER_SR
+    edge = round(0.25 * sr)
+    i, j = round(start * sr) - edge, round((start + length) * sr) + edge
+    if i < 0 or j > len(audio) or not stems.covers(i / sr, j / sr):
+        return
+    bed = sum(stems.at(name, i / sr, j - i) for name in ("drums", "bass", "other"))
+    fade = np.linspace(0, 1, edge)[:, None]
+    bed[:edge] = audio[i:i + edge] * (1 - fade) + bed[:edge] * fade
+    bed[-edge:] = audio[j - edge:j] * fade + bed[-edge:] * (1 - fade)
+    audio[i:j] = bed
+
+
 def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
               c_gain_release_sec: float | None = None, stems: dict | None = None,
               c_limit_sec: float | None = None) -> np.ndarray:
@@ -329,6 +358,9 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     use_stems = _stem_plan(plan, stems)
 
     a_audio = build_a_output(load_audio(path_a, sr), sr, plan, keylock)
+    if stems and "dj_start_sec" in plan:
+        _instrumental_window(a_audio, stems["a"], plan["a"]["mix_start_sec"] + plan["dj_start_sec"],
+                             plan["dj_duration_sec"])
     if use_stems:
         i0 = int(round(plan["a"]["mix_start_sec"] * sr))
         n = len(a_audio) - i0
@@ -349,6 +381,10 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     c_audio = load_audio(path_c, sr)
     if c_limit_sec is not None:
         c_audio = c_audio[:int(round(c_limit_sec * sr))]
+    if stems and "dj_start_sec" in plan:
+        rate = plan["c"]["playback_rate"]
+        _instrumental_window(c_audio, stems["c"], plan["c"]["start_from_sec"] + plan["dj_start_sec"] * rate,
+                             plan["dj_duration_sec"] * rate)
     c_out = build_c_output(c_audio, sr, plan, keylock)
     if use_stems:
         n = min(int(round((plan["a"]["stop_sec"] - plan["a"]["mix_start_sec"]) * sr)), len(c_out))
@@ -373,13 +409,28 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     return mix
 
 
-def limit_peaks(mix: np.ndarray, sr: int = RENDER_SR) -> np.ndarray:
-    """Look-ahead limiter to PEAK_TARGET_DBFS: turns down only around the peaks,
-    so a clip keeps the level of the songs it is stitched between."""
+def _oversampled_peaks(mix: np.ndarray) -> np.ndarray:
+    """Stereo-linked 4x peak estimate per frame. Overlap the FIR support so
+    a long mix never needs a complete four-times-oversampled copy in RAM."""
+    peaks = np.empty(len(mix))
+    block, margin = 65536, 16
+    for i in range(0, len(mix), block):
+        end = min(i + block, len(mix))
+        start = max(0, i - margin)
+        up = signal.resample_poly(mix[start:end + margin], 4, 1, axis=0)
+        frames = up[4 * (i - start):4 * (end - start)]
+        peaks[i:end] = np.abs(frames).reshape(end - i, -1).max(axis=1)
+    return peaks
+
+
+def limit_peaks(mix: np.ndarray, sr: int = RENDER_SR, *, opus: bool = False) -> np.ndarray:
+    """Stereo look-ahead limiter with extra headroom for Opus reconstruction.
+    A clip keeps the level of the songs it is stitched between."""
     if not mix.size:
         return mix
-    target = 10 ** (PEAK_TARGET_DBFS / 20)
-    need = np.minimum(1.0, target / np.maximum(np.max(np.abs(mix), axis=1), 1e-12))
+    target = 10 ** ((OPUS_CEILING_DB if opus else PEAK_TARGET_DBFS) / 20)
+    peaks = _oversampled_peaks(mix) if opus else np.max(np.abs(mix), axis=1)
+    need = np.minimum(1.0, target / np.maximum(peaks, 1e-12))
     size = 2 * int(LIMITER_WINDOW_SEC * sr) + 1
     gain = ndimage.uniform_filter1d(ndimage.minimum_filter1d(need, size, mode="nearest"), size, mode="nearest")
     return mix * np.minimum(gain, need)[:, None]
@@ -395,36 +446,32 @@ def write_audio(mix: np.ndarray, out_path: str, fmt: str = "wav", sr: int = REND
     if peak > target_peak:
         mix = mix * (target_peak / peak)
     if fmt == "opus":
-        sf.write(out_path, _resample(mix, sr, OPUS_SR), OPUS_SR, format="OGG", subtype="OPUS")
+        audio = limit_peaks(_resample(mix, sr, OPUS_SR), OPUS_SR, opus=True)
+        sf.write(out_path, audio, OPUS_SR, format="OGG", subtype="OPUS")
     else:
         sf.write(out_path, mix, sr, subtype="PCM_24")
 
 
-def transition_bounds(plan: dict, sr: int = RENDER_SR) -> dict:
-    """The clip of the mix a player needs: it starts where A's mix begins and
-    ends once C is back at rate 1.0 (the end of the plan's tempo curve), so
-    C continues from c_resume_sec of its own file at normal speed."""
-    start_sec = float(plan["a"]["mix_start_sec"])
-    c_start = float(plan["c"]["start_from_sec"])
-    delay = float(plan["c"].get("delay_sec", 0.0))
-    overlap_sec = float(plan["a"]["stop_sec"]) - start_sec - delay
-    pts = sorted(plan["tempo"], key=lambda p: p["c_time"])
-    local = [{"c_time": p["c_time"] - c_start, "rate": p["rate"]} for p in pts]
-    segments = _expand_ramp_segments(_rate_segments(local, local[-1]["c_time"]))
-    warped_sec = sum((c1 - c0) / rate for c0, c1, rate in segments)
-    c_resume_sec = pts[-1]["c_time"]
-    if warped_sec < overlap_sec:
-        c_resume_sec += overlap_sec - warped_sec
-        warped_sec = overlap_sec
-    if any(abs(p["rate"] - 1.0) >= RATE_EPSILON for p in pts):
-        # End on C's own samples, so the player can line the clip up with the file.
-        warped_sec += ORIGINAL_TAIL_SEC
-        c_resume_sec += ORIGINAL_TAIL_SEC
-    return {
-        "a_start_sec": round(start_sec, 3),
-        "duration_sec": round(int(round((delay + warped_sec) * sr)) / sr, 3),
-        "c_resume_sec": round(c_resume_sec, 3),
-    }
+def transition_bounds(plan: dict, sr: int = RENDER_SR, *, keylock: bool = True) -> dict:
+    """Track integer frames through the same pieces as build_c_output. The
+    original C must resume on the very next sample, including near-unity
+    pieces that keylock passes through without stretching."""
+    start = plan["a"]["mix_start_sec"]
+    delay = round((start + plan["c"].get("delay_sec", 0.0)) * sr) - round(start * sr)
+    overlap = round(plan["a"]["stop_sec"] * sr) - round(start * sr) - delay
+    c_start = plan["c"]["start_from_sec"]
+    local = sorted((dict(c_time=p["c_time"] - c_start, rate=p["rate"]) for p in plan["tempo"]),
+                   key=lambda p: p["c_time"])
+    consumed = round(local[-1]["c_time"] * sr)
+    warped = consumed
+    extra = 0
+    if any(abs(p["rate"] - 1.0) >= RATE_EPSILON for p in local):
+        segments = _expand_ramp_segments(_rate_segments(local, local[-1]["c_time"]))
+        warped = sum(_piece_frames(c0, c1, rate, sr, keylock) for c0, c1, rate in segments)
+        extra = round(ORIGINAL_TAIL_SEC * sr)
+    extra += max(0, overlap - warped)
+    return {"a_start_sec": start, "duration_sec": (delay + warped + extra) / sr,
+            "c_resume_sec": (round(c_start * sr) + consumed + extra) / sr}
 
 
 def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, stems: dict | None = None,
@@ -432,7 +479,7 @@ def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, 
     """The plan's transition clip (transition_bounds), before peak limiting,
     widened by before_sec of what plays before it (A as it is) and after_sec of
     what follows it (C at its own speed and level)."""
-    bounds = transition_bounds(plan)
+    bounds = transition_bounds(plan, keylock=keylock)
     # The clip ends where C continues from c_resume_sec (plus what is asked after it); a few seconds
     # more give the time-stretch its context. The rest of C's file is left out: warping all of it
     # took gigabytes and ran a live show's server out of memory.
@@ -447,20 +494,40 @@ def transition_clip(plan: dict, path_a: str, path_c: str, keylock: bool = True, 
     return mix[start - before:start + n + after]
 
 
-def render_broadcast(plan: dict, path_a: str, path_c: str, out_path: str, stems: dict | None) -> float:
+def crossfade(tail: np.ndarray, head: np.ndarray) -> np.ndarray:
+    """Equal-power fallback. The caller supplies only the available tail."""
+    n = min(len(tail), max(1, len(head) // 2), 2 * RENDER_SR)
+    if not n or not len(head):
+        raise ValueError("empty song in crossfade")
+    f = np.linspace(0, np.pi / 2, n)[:, None]
+    return tail[-n:] * np.cos(f) + head[:n] * np.sin(f)
+
+
+def render_broadcast(plan: dict | None, path_a: str, path_c: str, out_path: str, stems: dict | None) -> float:
     """Write the two originals around the live transition, returning C's entry in output seconds."""
+    if plan is None:
+        a, c = load_audio(path_a), load_audio(path_c)
+        clip = crossfade(a, c)
+        with sf.SoundFile(out_path, "w", RENDER_SR, 2, subtype="PCM_16") as out:
+            out.write(a[:-len(clip)])
+            out.write(limit_peaks(clip))
+            out.write(c[len(clip):])
+        return (len(a) - len(clip)) / RENDER_SR
     bounds = transition_bounds(plan)
     clip = transition_clip(plan, path_a, path_c, True, stems)
     start = round(bounds["a_start_sec"] * RENDER_SR)
     resume = round(bounds["c_resume_sec"] * RENDER_SR)
     entry = round((plan["a"]["mix_start_sec"] + float(plan["c"].get("delay_sec", 0))) * RENDER_SR)
-    if not start <= entry < start + len(clip):
+    if not 0 <= start <= entry < start + len(clip) or len(clip) != round(bounds["duration_sec"] * RENDER_SR):
         raise ValueError("incoming song outside the transition")
     # Keep the live renderer's bounded time stretch. Only the transition needs processing.
     with sf.SoundFile(out_path, "w", RENDER_SR, 2, subtype="PCM_16") as out:
         out.write(load_audio(path_a)[:start])
         out.write(limit_peaks(clip))
-        out.write(load_audio(path_c)[resume:])
+        c = load_audio(path_c)
+        if not 0 <= resume <= len(c):
+            raise ValueError("transition past the end of C")
+        out.write(c[resume:])
     return entry / RENDER_SR
 
 
