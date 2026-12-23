@@ -56,7 +56,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import security
-from dj import C_LOUDNESS_SEC, MAX_BLEND_SEC, VOICE_MODES, dj_clip, intro_clip, live_bridge, loudness_db, voice_clip
+from dj import C_LOUDNESS_SEC, MAX_BLEND_SEC, VOICE_MODES, dj_clip, intro_clip, live_bridge, loudness_db, plan_stretch, voice_clip
 from render import FFMPEG_PATH, RENDER_SR, limit_peaks, load_audio
 
 SR = RENDER_SR
@@ -403,7 +403,8 @@ class Session:
                         and 0 <= round(info["c_resume_sec"] * SR) <= len(item.audio)
                         and len(clip) == round(info["duration_sec"] * SR) > 0 and np.isfinite(clip).all()):
                     raise ValueError("transition does not fit the remaining audio")
-                return clip, {**info, "strategy": plan["strategy"]}
+                rate, stretch = plan_stretch(plan)
+                return clip, {**info, "strategy": plan["strategy"], "rate": rate, "stretch": stretch}
             except Exception as e:
                 # Analysis, cached stems and external DSP are optional. Both
                 # sources have already decoded, so they can play without them.
@@ -563,6 +564,9 @@ class Session:
             attrs.append(f'X-ARTIST="{_quoted(item.artist)}"')
         if item.info.get("strategy"):
             attrs.append(f'X-STRATEGY="{item.info["strategy"]}"')
+        if item.info.get("stretch"):
+            attrs.append(f'X-STRETCH="{item.info["stretch"]}"')
+            attrs.append(f"X-RATE={item.info['rate']}")
         if item.info.get("voice"):
             attrs.append(f'X-VOICE="{item.info["voice"]["mode"]}"')
         return "#EXT-X-DATERANGE:" + ",".join(attrs)

@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
+from dj import plan_stretch
 from mixer import GRID_SOURCES, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, render_broadcast, transition_bounds
 import stems as stem_store
@@ -816,15 +817,15 @@ def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, f
 
 
 def _render_pair(path_a: str, path_c: str, a: str, c: str, log: Callable[[str], None],
-                 render_pair: Callable, fallback: str) -> tuple[float, str]:
+                 render_pair: Callable, fallback: str) -> tuple[float, str, float, str]:
     """Retry the same sources without analysis or effects. The renderer
     reopens its temporary output from scratch, including any opening speech."""
     try:
         plan, stems = _live_plan(path_a, path_c, True, a, c, log)
-        return render_pair(plan, stems), plan.get("strategy", "classic")
+        return (render_pair(plan, stems), plan.get("strategy", "classic"), *plan_stretch(plan))
     except Exception as exc:
         log(f"using {fallback} after transition failure: {exc}")
-    return render_pair(None, None), fallback
+    return render_pair(None, None), fallback, 1.0, "none"
 
 
 @app.post("/mix/broadcast", dependencies=[Depends(security.mix_slot)])
@@ -840,12 +841,13 @@ async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uui
         fd, output = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
         owned.append(output)
-        entry, strategy = await run_in_threadpool(
+        entry, strategy, rate, stretch = await run_in_threadpool(
             _render_pair, path_a, path_c, a, c, log,
             lambda plan, stems: render_broadcast(plan, path_a, path_c, output, stems), "crossfade")
         response = FileResponse(output, media_type=MEDIA_TYPES["wav"], background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
-                                         "X-Mix-Strategy": str(strategy)})
+                                         "X-Mix-Strategy": str(strategy), "X-Mix-Rate": str(rate),
+                                         "X-Mix-Stretch": stretch})
         owned.clear()  # response now owns the files
         return response
     except (ValueError, RuntimeError) as exc:
@@ -961,7 +963,7 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
         if fragment_a_id:
             a = str(fragment_a_id)
             path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
-            entry, strategy = await run_in_threadpool(
+            entry, strategy, rate, stretch = await run_in_threadpool(
                 _render_pair, path_a, path_c, a, c, lambda step: logger.info("Voice [%s] %s", ref, step),
                 lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems), "dj_bridge")
         else:
@@ -969,10 +971,11 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
             if temporary:
                 owned.append(path_c)
             entry = await run_in_threadpool(render_voice, path_c, paths, gains, output, None, None, None)
-            strategy = "intro"
+            strategy, rate, stretch = "intro", 1.0, "none"
         response = FileResponse(output, media_type="audio/wav", background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
-                                         "X-Mix-Strategy": str(strategy)})
+                                         "X-Mix-Strategy": str(strategy), "X-Mix-Rate": str(rate),
+                                         "X-Mix-Stretch": stretch})
         owned.clear()
         return response
     except (ValueError, RuntimeError, FileNotFoundError) as exc:
@@ -1008,7 +1011,8 @@ async def jingle_mix(jingle_id: uuid.UUID = Form(...), content_id: uuid.UUID = F
         await run_in_threadpool(render_jingle, *sources, voice, gain, output)
         response = FileResponse(output, media_type="audio/wav", background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": "0", "X-Request-Id": _request_ref(x_request_id),
-                                         "X-Mix-Strategy": "bulletin" if outro_id else "jingle"})
+                                         "X-Mix-Strategy": "bulletin" if outro_id else "jingle",
+                                         "X-Mix-Rate": "1.0", "X-Mix-Stretch": "none"})
         owned.clear()
         return response
     except (ValueError, RuntimeError, FileNotFoundError) as exc:

@@ -357,3 +357,15 @@ def render_jingle(jingle: str, content: str, outro: str | None, background: str 
             main = limit_peaks(main + bed * 10 ** (DUCK_DB / 20))
         out.write(main)
         out.write(_trimmed(outro))
+
+
+def plan_stretch(plan: dict | None) -> tuple[float, str]:
+    if plan is None:
+        return 1.0, "none"
+    if plan["a"].get("ramp"):
+        return plan["a"]["ramp"]["rate"], "ramp"
+    hold = plan["a"].get("hold")
+    if hold and hold["kind"] == "pad":
+        return round(hold["duration_sec"] / (hold["to_sec"] - hold["from_sec"]), 4), "pad"
+    rate = plan["c"]["playback_rate"]
+    return (rate, "rate") if abs(rate - 1.0) > 1e-3 else (1.0, "none")

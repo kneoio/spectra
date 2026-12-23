@@ -163,7 +163,7 @@ class RecoveryTest(unittest.TestCase):
             return dj.render_voice(self.c, [self.voice] * 2, [1, 1], self.out, self.a, plan, stems)
 
         with patch.object(service, "_live_plan", return_value=(plan_bridge(4), None)):
-            entry, strategy = service._render_pair(self.a, self.c, "a", "c", lambda _: None, voiced, "dj_bridge")
+            entry, strategy, *_ = service._render_pair(self.a, self.c, "a", "c", lambda _: None, voiced, "dj_bridge")
         self.assertEqual(strategy, "dj_bridge")
         output = render.load_audio(self.out)
         self.assertEqual(len(output), round(entry * SR) + 3 * SR)
@@ -181,7 +181,7 @@ class RecoveryTest(unittest.TestCase):
             return render.render_broadcast(plan, self.a, self.c, self.out, stems)
 
         with patch.object(service, "_live_plan", side_effect=ValueError("no beats")):
-            entry, strategy = service._render_pair(self.a, self.c, "a", "c", lambda _: None, broadcast, "crossfade")
+            entry, strategy, *_ = service._render_pair(self.a, self.c, "a", "c", lambda _: None, broadcast, "crossfade")
         self.assertEqual((entry, strategy), (2.5, "crossfade"))
         self.assertEqual(sf.info(self.out).frames, round(5.5 * SR))
 
