@@ -358,13 +358,9 @@ class Session:
             raise ValueError("invalid song samples")
         voice = None
         if item.tts_path:
-            try:
-                voice = load_audio(item.tts_path)
-                if not voice.any() or not np.isfinite(voice).all():
-                    raise ValueError("invalid DJ recording")
-            except (ValueError, RuntimeError, OSError) as exc:
-                logger.warning("Live [%s] %s: unavailable DJ recording, keeping song: %s", self.slug, item.item_id, exc)
-                voice = None
+            voice = load_audio(item.tts_path)
+            if not voice.any() or not np.isfinite(voice).all():
+                raise ValueError("invalid DJ recording")
         item.audio = _int16(audio)
         if a_item is None:
             clip, info = intro_clip(audio, voice, item.voice_mode)
@@ -391,12 +387,10 @@ class Session:
             def log(msg: str) -> None:
                 logger.info("Live [%s] %s: %s", self.slug, item.item_id, msg)
 
-            try:
-                deadline = time.monotonic() + budget
-                plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
-                                          item.fragment_id, log, dj_seconds, deadline)
-                if deadline - time.monotonic() < CHUNK_SEC:
-                    raise ValueError("less than one chunk left after planning")
+            deadline = time.monotonic() + budget
+            plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
+                                      item.fragment_id, log, dj_seconds, deadline)
+            if deadline - time.monotonic() >= CHUNK_SEC:
                 clip, info = dj_clip(item.path, previous.path, plan, voice_mode=item.voice_mode, voice=voice,
                                      stems=stems, earliest_a_sec=earliest_sec)
                 if not (earliest <= round(info["a_start_sec"] * SR) < len(tail)
@@ -405,10 +399,6 @@ class Session:
                     raise ValueError("transition does not fit the remaining audio")
                 rate, stretch = plan_stretch(plan)
                 return clip, {**info, "strategy": plan["strategy"], "rate": rate, "stretch": stretch}
-            except Exception as e:
-                # Analysis, cached stems and external DSP are optional. Both
-                # sources have already decoded, so they can play without them.
-                logger.warning("Live [%s] %s: using simple transition: %s", self.slug, item.item_id, e)
         head = item.audio[:round(C_LOUDNESS_SEC * SR)].astype(float) / 32767
         return live_bridge(tail, head, earliest, voice)
 

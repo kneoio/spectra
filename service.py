@@ -817,15 +817,9 @@ def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, f
 
 
 def _render_pair(path_a: str, path_c: str, a: str, c: str, log: Callable[[str], None],
-                 render_pair: Callable, fallback: str) -> tuple[float, str, float, str]:
-    """Retry the same sources without analysis or effects. The renderer
-    reopens its temporary output from scratch, including any opening speech."""
-    try:
-        plan, stems = _live_plan(path_a, path_c, True, a, c, log)
-        return (render_pair(plan, stems), plan.get("strategy", "classic"), *plan_stretch(plan))
-    except Exception as exc:
-        log(f"using {fallback} after transition failure: {exc}")
-    return render_pair(None, None), fallback, 1.0, "none"
+                 render_pair: Callable) -> tuple[float, str, float, str]:
+    plan, stems = _live_plan(path_a, path_c, True, a, c, log)
+    return (render_pair(plan, stems), plan.get("strategy", "classic"), *plan_stretch(plan))
 
 
 @app.post("/mix/broadcast", dependencies=[Depends(security.mix_slot)])
@@ -843,7 +837,7 @@ async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uui
         owned.append(output)
         entry, strategy, rate, stretch = await run_in_threadpool(
             _render_pair, path_a, path_c, a, c, log,
-            lambda plan, stems: render_broadcast(plan, path_a, path_c, output, stems), "crossfade")
+            lambda plan, stems: render_broadcast(plan, path_a, path_c, output, stems))
         response = FileResponse(output, media_type=MEDIA_TYPES["wav"], background=BackgroundTask(_cleanup, *owned),
                                 headers={"X-Mix-C-Start-Sec": str(entry), "X-Request-Id": ref,
                                          "X-Mix-Strategy": str(strategy), "X-Mix-Rate": str(rate),
@@ -965,7 +959,7 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
             path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
             entry, strategy, rate, stretch = await run_in_threadpool(
                 _render_pair, path_a, path_c, a, c, lambda step: logger.info("Voice [%s] %s", ref, step),
-                lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems), "dj_bridge")
+                lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems))
         else:
             path_c, temporary = await run_in_threadpool(_resolve_file, c, None)
             if temporary:

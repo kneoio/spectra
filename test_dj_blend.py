@@ -142,26 +142,22 @@ class LiveTest(unittest.TestCase):
                 self.assertLessEqual(np.abs(clip).max(), 10 ** (render.PEAK_TARGET_DBFS / 20) + 1e-8)
             planner.assert_not_called()
 
-    def test_unplannable_music_degrades_to_a_short_fade(self):
+    def test_unplannable_music_is_an_error(self):
         self.item.voice_mode = None
         with patch.object(live._hooks, "plan", side_effect=ValueError("no beats")) as planner:
-            clip, info = self.session._transition(self.previous, self.item, 0, None)
+            with self.assertRaisesRegex(ValueError, "no beats"):
+                self.session._transition(self.previous, self.item, 0, None)
         self.assertTrue(planner.call_args.args[2])
-        self.assertEqual(info["strategy"], "crossfade")
-        self.assertEqual(len(clip), 2 * SR)
 
-    def test_between_keeps_the_voice_when_the_incoming_music_is_too_short(self):
+    def test_between_with_too_short_incoming_music_is_an_error(self):
         self.item.voice_mode = "between"
         self.item.path = str(Path(self.path).with_name("short.wav"))
         sf.write(self.item.path, probe(5, 800), SR)
         self.item.audio = live._int16(render.load_audio(self.item.path))
         plan = mixer.plan_mix(edge(), edge(seconds=5))
         with patch.object(live._hooks, "plan", return_value=(plan, None)):
-            clip, info = self.session._transition(self.previous, self.item, 0, probe(7, 440))
-        self.assertEqual(info["strategy"], "dj_bridge")
-        self.assertLessEqual(info["c_resume_sec"], 5)
-        self.assertGreater(len(clip), info["voice"]["end_sec"] * SR)
-        self.assertAlmostEqual(info["voice"]["end_sec"] - info["voice"]["start_sec"], 7)
+            with self.assertRaisesRegex(ValueError, "too short"):
+                self.session._transition(self.previous, self.item, 0, probe(7, 440))
 
     def test_dj_path_uses_voice_duration_without_effects_or_separation(self):
         heard = {"music": None, "vocals": [{"start": 0, "end": 15}]}

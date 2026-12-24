@@ -119,22 +119,20 @@ class RecoveryTest(unittest.TestCase):
         resolver.start()
         self.addCleanup(resolver.stop)
 
-    def test_bad_optional_analysis_or_invalid_resume_preserves_the_complete_recording(self):
+    def test_failed_analysis_or_invalid_transition_is_an_error(self):
         bad = dict(a_start_sec=2, c_resume_sec=10, duration_sec=1)
-        for error in (OSError("model unavailable"), None):
-            with patch.object(live._hooks, "plan", side_effect=error, return_value=(plan_bridge(4), None)), \
-                    patch.object(live, "dj_clip", return_value=(probe(1, 200), bad)):
+        with patch.object(live._hooks, "plan", side_effect=OSError("model unavailable")):
+            with self.assertRaises(OSError):
                 self.session._render_sync(self.item, self.previous, 1)
-            info = self.item.info
-            self.assertEqual(info["strategy"], "dj_bridge")
-            self.assertAlmostEqual(info["voice"]["end_sec"] - info["voice"]["start_sec"], 6)
-            self.assertLessEqual(self.item.c_resume, 3 * SR)
-            self.assertGreater(len(self.item.clip), info["voice"]["end_sec"] * SR)
+        with patch.object(live._hooks, "plan", return_value=(plan_bridge(4), None)), \
+                patch.object(live, "dj_clip", return_value=(probe(1, 200), bad)):
+            with self.assertRaisesRegex(ValueError, "does not fit"):
+                self.session._render_sync(self.item, self.previous, 1)
 
-    def test_invalid_optional_voice_keeps_song_but_missing_source_is_an_error(self):
+    def test_invalid_voice_and_missing_source_are_errors(self):
         sf.write(self.voice, np.empty((0, 2)), SR)
-        self.session._render_sync(self.item, None, 0)
-        self.assertEqual(self.item.length_sec, 3)
+        with self.assertRaisesRegex(ValueError, "invalid DJ recording"):
+            self.session._render_sync(self.item, None, 0)
         sf.write(self.c, np.empty((0, 2)), SR)
         with self.assertRaisesRegex(ValueError, "empty song"):
             self.session._render_sync(self.item, None, 0)
@@ -158,13 +156,11 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.item.info["voice"]["end_sec"], 15)
         self.assertEqual(self.item.length_sec, 16.5)
 
-    def test_two_announcements_and_short_songs_keep_timeline_after_retry(self):
+    def test_two_announcements_keep_timeline(self):
         def voiced(plan, stems):
             return dj.render_voice(self.c, [self.voice] * 2, [1, 1], self.out, self.a, plan, stems)
 
-        with patch.object(service, "_live_plan", return_value=(plan_bridge(4), None)):
-            entry, strategy, *_ = service._render_pair(self.a, self.c, "a", "c", lambda _: None, voiced, "dj_bridge")
-        self.assertEqual(strategy, "dj_bridge")
+        entry = voiced(None, None)
         output = render.load_audio(self.out)
         self.assertEqual(len(output), round(entry * SR) + 3 * SR)
         # Both recordings occupy six seconds, with a 2.2 s gap between them.
@@ -176,14 +172,13 @@ class RecoveryTest(unittest.TestCase):
             for j in (0, 5 * SR):
                 self.assertGreater(np.mean((samples * carrier)[j:j + SR]), .03)
 
-    def test_broadcast_crossfade_on_failed_analysis(self):
+    def test_broadcast_fails_on_failed_analysis(self):
         def broadcast(plan, stems):
             return render.render_broadcast(plan, self.a, self.c, self.out, stems)
 
         with patch.object(service, "_live_plan", side_effect=ValueError("no beats")):
-            entry, strategy, *_ = service._render_pair(self.a, self.c, "a", "c", lambda _: None, broadcast, "crossfade")
-        self.assertEqual((entry, strategy), (2.5, "crossfade"))
-        self.assertEqual(sf.info(self.out).frames, round(5.5 * SR))
+            with self.assertRaises(ValueError):
+                service._render_pair(self.a, self.c, "a", "c", lambda _: None, broadcast)
 
 
 class EncoderTest(unittest.TestCase):
