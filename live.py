@@ -33,6 +33,10 @@ The stream:
 - Rendering is lazy: only the transition into the next item is rendered, and
   only songs that are current or next are decoded.
 
+A session may be given a list of allowed mix types (mixer.MIX_TYPES) when it is
+created; its transitions are then made of those only, and while a late mix
+renders, the current song goes on into its held tail instead of stalling.
+
 Only jesoos calls the control endpoints (there is no authentication in spectra:
 the proxy must expose only the GETs of the playlist and its chunks)."""
 
@@ -56,7 +60,9 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import security
-from dj import C_LOUDNESS_SEC, MAX_BLEND_SEC, VOICE_MODES, dj_clip, intro_clip, live_bridge, loudness_db, plan_stretch, voice_clip
+from dj import (C_LOUDNESS_SEC, MAX_BLEND_SEC, MUSIC_UNDER_DB, VOICE_MODES, dj_clip, intro_clip, live_bridge,
+                loudness_db, music_bridge, plan_stretch, voice_clip, voice_over_end)
+from mixer import DJ_OVER_MUSIC, NoFit, allows, mix_list
 from render import FFMPEG_PATH, RENDER_SR, limit_peaks, load_audio
 
 SR = RENDER_SR
@@ -164,6 +170,7 @@ class Item:
 class Session:
     slug: str
     dir: str
+    allowed: frozenset[str] | None = None  # the allowed mix types, None: all, chosen as without a list
     created: float = field(default_factory=time.monotonic)
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))  # stream sec 0, for the playlist's times
     state: str = "waiting"  # waiting, running, ended
@@ -252,6 +259,12 @@ class Session:
                         self._finish_current()
                         self._make_current(head)
                         continue
+                    if (self.allowed is not None and head.state != "ready" and self.fetched_end > 0
+                            and self.produced / SR - self.clock < PLAN_LEAD_SEC):
+                        # The player is running short: go on with the song; the render is redone if it
+                        # comes too late for the part already sent.
+                        self.limit = min(self.pos + n, len(cur.audio))
+                        continue
                     return None  # the transition into head is still rendering
                 self._finish_current()
                 continue
@@ -304,7 +317,11 @@ class Session:
         a_item = cur if cur is not None and self.limit < len(cur.audio) and head.fragment_id else None
         if head.fragment_id is None and cur is not None:
             # A voice alone follows the song's end, which then plays out whole, at the song's loudness.
-            self.limit = len(cur.audio)
+            # As dj_over_music it goes over the end not yet played.
+            if self.allowed is not None and DJ_OVER_MUSIC in self.allowed and self.limit < len(cur.audio):
+                a_item = cur
+            else:
+                self.limit = len(cur.audio)
             head.level_db = loudness_db(cur.audio[-int(C_LOUDNESS_SEC * SR):].astype(np.float64) / 32767.0)
         head.state = "rendering"
         head.from_item = a_item.item_id if a_item else None
@@ -345,6 +362,17 @@ class Session:
 
     def _render_sync(self, item: Item, a_item: Item | None, earliest_sec: float) -> None:
         if item.fragment_id is None:
+            if a_item is not None:
+                earliest = round(earliest_sec * SR)
+                voice = load_audio(item.tts_path)
+                if not voice.any() or not np.isfinite(voice).all():
+                    raise ValueError("invalid DJ recording")
+                clip, start, info = voice_over_end(a_item.audio[earliest:].astype(np.float64) / 32767.0, voice,
+                                                   item.level_db)
+                item.a_start, item.c_resume = earliest + start, 0
+                item.clip, item.audio, item.info = _int16(clip), np.zeros((0, 2), dtype=np.int16), info
+                item.length_sec = len(item.clip) / SR
+                return
             clip, info = voice_clip(item.tts_path, item.level_db)
             item.c_resume = 0
             item.clip, item.audio, item.info = _int16(clip), np.zeros((0, 2), dtype=np.int16), info
@@ -363,7 +391,7 @@ class Session:
                 raise ValueError("invalid DJ recording")
         item.audio = _int16(audio)
         if a_item is None:
-            clip, info = intro_clip(audio, voice, item.voice_mode)
+            clip, info = intro_clip(audio, voice, item.voice_mode, self.allowed)
         else:
             del audio  # do not hold a full floating-point copy through the render
             clip, info = self._transition(a_item, item, earliest_sec, voice)
@@ -379,28 +407,59 @@ class Session:
         tail = previous.audio
         earliest = round(earliest_sec * SR)
         seconds = len(voice) / SR if voice is not None else None
+        over_music = voice is not None and self.allowed is not None and DJ_OVER_MUSIC in self.allowed
+        planned = voice is None or over_music or allows(self.allowed, "dj_blend")
         budget = (self.produced + self.limit - self.pos) / SR - self.clock
-        if budget >= PLAN_LEAD_SEC and (seconds is None or seconds <= MAX_BLEND_SEC):
-            advanced = voice is None and item.strategies and budget >= ADVANCED_LEAD_SEC
-            dj_seconds = seconds if item.voice_mode == "over" else None
 
-            def log(msg: str) -> None:
-                logger.info("Live [%s] %s: %s", self.slug, item.item_id, msg)
+        def log(msg: str) -> None:
+            logger.info("Live [%s] %s: %s", self.slug, item.item_id, msg)
 
-            deadline = time.monotonic() + budget
-            plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
-                                      item.fragment_id, log, dj_seconds, deadline)
-            if deadline - time.monotonic() >= CHUNK_SEC:
-                clip, info = dj_clip(item.path, previous.path, plan, voice_mode=item.voice_mode, voice=voice,
-                                     stems=stems, earliest_a_sec=earliest_sec)
-                if not (earliest <= round(info["a_start_sec"] * SR) < len(tail)
-                        and 0 <= round(info["c_resume_sec"] * SR) <= len(item.audio)
-                        and len(clip) == round(info["duration_sec"] * SR) > 0 and np.isfinite(clip).all()):
-                    raise ValueError("transition does not fit the remaining audio")
-                rate, stretch = plan_stretch(plan)
-                return clip, {**info, "strategy": plan["strategy"], "rate": rate, "stretch": stretch}
+        if planned and budget >= PLAN_LEAD_SEC and (seconds is None or seconds <= MAX_BLEND_SEC):
+            try:
+                clip = self._planned(previous, item, earliest_sec, voice, budget,
+                                     MUSIC_UNDER_DB if over_music else None, log)
+                if clip is not None:
+                    if over_music:
+                        clip[1]["strategy"] = DJ_OVER_MUSIC
+                    return clip
+            except NoFit as e:
+                if self.allowed is None:
+                    raise
+                log(f"{e}; using {DJ_OVER_MUSIC if over_music else 'the plain ' + ('crossfade' if voice is None else 'bridge')}")
+        if over_music:
+            head = item.audio[:len(voice) + round(C_LOUDNESS_SEC * SR)].astype(float) / 32767
+            n = min(2 * SR, max(0, len(tail) - earliest))
+            clip, info = music_bridge(head, voice, tail[len(tail) - n:].astype(float) / 32767)
+            info["a_start_sec"] = (len(tail) - round(info.pop("crossfade_sec") * SR)) / SR
+            return clip, info
         head = item.audio[:round(C_LOUDNESS_SEC * SR)].astype(float) / 32767
         return live_bridge(tail, head, earliest, voice)
+
+    def _planned(self, previous: Item, item: Item, earliest_sec: float, voice: np.ndarray | None, budget: float,
+                 under_db: float | None, log: Callable[[str], None]) -> tuple[np.ndarray, dict] | None:
+        """The planned transition, None if planning it used up the time."""
+        tail = previous.audio
+        earliest = round(earliest_sec * SR)
+        advanced = voice is None and item.strategies and budget >= ADVANCED_LEAD_SEC
+        dj_seconds = len(voice) / SR if voice is not None and item.voice_mode == "over" else None
+        deadline = time.monotonic() + budget
+        plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
+                                  item.fragment_id, log, dj_seconds, deadline, self.allowed)
+        if voice is None and not allows(self.allowed, plan["strategy"]):
+            raise NoFit(f"{plan['strategy']} is not in the list")
+        if deadline - time.monotonic() < CHUNK_SEC:
+            return None
+        clip, info = dj_clip(item.path, previous.path, plan, voice_mode=item.voice_mode, voice=voice,
+                             stems=stems, earliest_a_sec=earliest_sec, under_db=under_db)
+        if round(info["a_start_sec"] * SR) < earliest:
+            # Possible after a late render: the song went on past where this mix would start.
+            raise NoFit("transition does not fit the remaining audio")
+        if not (round(info["a_start_sec"] * SR) < len(tail)
+                and 0 <= round(info["c_resume_sec"] * SR) <= len(item.audio)
+                and len(clip) == round(info["duration_sec"] * SR) > 0 and np.isfinite(clip).all()):
+            raise ValueError("transition does not fit the remaining audio")
+        rate, stretch = plan_stretch(plan)
+        return clip, {**info, "strategy": plan["strategy"], "rate": rate, "stretch": stretch}
 
     def _fail(self, item: Item, error: str) -> None:
         item.state = "failed"
@@ -797,6 +856,10 @@ def _quoted(value: str) -> str:
     return value.replace('"', "'").replace("\r", " ").replace("\n", " ")
 
 
+class SessionRequest(BaseModel):
+    allowed_mixes: list[str] | None = None
+
+
 class ItemRequest(BaseModel):
     item_id: str
     fragment_id: str | None = None
@@ -827,19 +890,27 @@ def _ref(value: str | None) -> str:
 
 
 @router.post("/live/{slug}", status_code=201)
-async def create_session(slug: str, x_request_id: str | None = Header(None)) -> dict:
-    """Create the session of one player show. 409 if it exists."""
+async def create_session(slug: str, request: SessionRequest | None = None,
+                         x_request_id: str | None = Header(None)) -> dict:
+    """Create the session of one player show. 409 if it exists. allowed_mixes
+    (mixer.MIX_TYPES) limits its transitions; empty or absent, all are allowed."""
     _slug(slug)
+    try:
+        allowed = mix_list(request.allowed_mixes if request else None)
+    except ValueError as e:
+        logger.warning("Live [%s] create refused [%s]: %s", slug, _ref(x_request_id), e)
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if slug in _sessions:
         logger.warning("Live [%s] create refused [%s]: exists", slug, _ref(x_request_id))
         raise HTTPException(status_code=409, detail=f"live session {slug} exists")
     path = os.path.join(LIVE_DIR, slug)
     shutil.rmtree(path, ignore_errors=True)
     os.makedirs(path)
-    s = Session(slug=slug, dir=path)
+    s = Session(slug=slug, dir=path, allowed=allowed)
     _sessions[slug] = s
     s.task = asyncio.create_task(s.run())
-    logger.info("Live [%s] created [%s]", slug, _ref(x_request_id))
+    logger.info("Live [%s] created [%s], allowed mixes: %s", slug, _ref(x_request_id),
+                ", ".join(sorted(allowed)) if allowed else "all")
     return {"slug": slug, "playlist": f"/live/{slug}/{PLAYLIST}", "chunk_sec": CHUNK_SEC}
 
 

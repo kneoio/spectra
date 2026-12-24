@@ -440,7 +440,8 @@ def _stems_for(fragment_a_id: str | None, fragment_c_id: str | None, path_a: str
 def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict | None, seconds: float,
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
               get_stems: Callable[[], dict | None] | None = None, *,
-              dj_seconds: float | None = None) -> tuple[dict, dict | None]:
+              dj_seconds: float | None = None,
+              allowed: frozenset[str] | None = None) -> tuple[dict, dict | None]:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
@@ -486,7 +487,8 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
         progress("Choosing the mix")
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
-                               note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"])
+                               note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"],
+                               allowed=allowed)
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c, dj_seconds=dj_seconds)
     return _absolutize_plan(plan, map_a["segment_offset_sec"]), stems
@@ -851,7 +853,8 @@ async def broadcast_mix(fragment_a_id: uuid.UUID = Form(...), fragment_c_id: uui
 
 
 def _party_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, fragment_c_id: str,
-                log: Callable[[str], None], dj_seconds: float | None, deadline: float) -> tuple[dict, dict | None]:
+                log: Callable[[str], None], dj_seconds: float | None, deadline: float,
+                allowed: frozenset[str] | None = None) -> tuple[dict, dict | None]:
     """Only live HLS has a playback deadline. Never separate stems on this path."""
     def cached():
         if deadline - time.monotonic() < live.ADVANCED_LEAD_SEC:
@@ -863,7 +866,7 @@ def _party_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, 
         return {"a": a, "c": c} if c else None
 
     plan, stems = _plan_for(path_a, path_c, None, None, DEFAULT_MIX_SECONDS, DEFAULT_MIX_GRID,
-                            strategies and dj_seconds is None, log, cached, dj_seconds=dj_seconds)
+                            strategies and dj_seconds is None, log, cached, dj_seconds=dj_seconds, allowed=allowed)
     if dj_seconds is not None and plan["score"]["dj_vocal_overlap"] > 0:
         stems = cached()
     log(f"planned: {_plan_summary(plan)}")

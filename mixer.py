@@ -76,6 +76,37 @@ class Strategy(StrEnum):
         return self.value.replace("_", " ").title()
 
 
+# Live shows may be limited to a list of mix types: the strategies, and the two
+# ways the DJ's speech is mixed that are not one.
+DJ_BRIDGE = "dj_bridge"  # the voice alone between the songs
+DJ_OVER_MUSIC = "dj_over_music"  # the music stays clearly audible under the voice; only used when listed
+MIX_TYPES = (*(s.value for s in Strategy), DJ_BRIDGE, DJ_OVER_MUSIC)
+
+
+class NoFit(ValueError):
+    """This kind of mix cannot be made of these songs."""
+
+
+def allows(allowed: frozenset[str] | None, name: str) -> bool:
+    """Whether a list of mix types (None: no list) lets `name` be used."""
+    return allowed is None or name in allowed
+
+
+def mix_list(names: list[str] | None) -> frozenset[str] | None:
+    """A list of allowed mix types, None where it is empty. It must hold a music
+    mix and a DJ mix that can be made of any two songs."""
+    if not names:
+        return None
+    unknown = sorted(set(names) - set(MIX_TYPES))
+    if unknown:
+        raise ValueError(f"unknown mix types: {', '.join(unknown)}")
+    if Strategy.CROSSFADE not in names:
+        raise ValueError("allowed_mixes must include crossfade")
+    if DJ_OVER_MUSIC not in names and DJ_BRIDGE not in names:
+        raise ValueError(f"allowed_mixes must include {DJ_OVER_MUSIC} or {DJ_BRIDGE}")
+    return frozenset(names)
+
+
 class Track:
     """One edge of a song (analysis.spectral_map): band levels, loudness, beats."""
 
@@ -443,7 +474,7 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
         raise ValueError(f"grid must be one of {GRID_SOURCES}, got {grid!r}")
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
     if a.bpm <= 0 or c.bpm <= 0:
-        raise ValueError("no tempo found in the outgoing or incoming track")
+        raise NoFit("no tempo found in the outgoing or incoming track")
     rate, tempo_matched = tempo_rate(a.bpm, c.bpm, max_speedup)
     beat = 60 / a.bpm
     _, a_end = _content_bounds(a)
@@ -481,7 +512,7 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
                     score["total"] += 2 * score["dj_vocal_overlap"] + 0.05 * at / bar
                 candidates.append((score, float(a_in), float(c_in), n_beats))
     if not candidates:
-        raise ValueError("segments too short for any beat-aligned overlap")
+        raise NoFit("segments too short for any beat-aligned overlap")
 
     candidates.sort(key=lambda x: x[0]["total"])
     score, a_in, c_in, n_beats = candidates[0]

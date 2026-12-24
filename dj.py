@@ -20,12 +20,15 @@ import numpy as np
 from scipy import signal
 
 from dsp import highpass
+from mixer import DJ_OVER_MUSIC, NoFit, allows
 from render import RENDER_SR, crossfade, limit_peaks, load_audio, transition_bounds, transition_clip
 
 VOICE_MODES = ("over", "between")
 # Fixed bed gain for bulletins. Live DJ speech uses the adaptive margin below.
 DUCK_DB = -10.0
 DJ_MARGIN_DB = 12.0
+# The music's level under the voice in a dj_over_music mix: quieter, but clearly heard.
+MUSIC_UNDER_DB = -12.0
 SPEECH_BAND_DB = -5.0
 MAX_BLEND_SEC = 12.0
 DUCK_ATTACK_SEC = 0.5
@@ -98,7 +101,8 @@ def duck_gain(n: int, voice_start: float, voice_end: float, from_start: bool = F
     return 10 ** (_duck_amount(n, start, end, from_start, sr) * DUCK_DB / 20)
 
 
-def _speech_mix(music: np.ndarray, voice: np.ndarray, at: float, from_start: bool = False) -> np.ndarray:
+def _speech_mix(music: np.ndarray, voice: np.ndarray, at: float, from_start: bool = False,
+                under_db: float | None = None) -> np.ndarray:
     """Make room for an already leveled voice. Measure the actual overlap
     after the voice gain cap. Hold the duck through pauses so a loud beat
     cannot bring the music back between words."""
@@ -107,6 +111,10 @@ def _speech_mix(music: np.ndarray, voice: np.ndarray, at: float, from_start: boo
         raise ValueError("the clip must contain the entire DJ recording")
     if not len(voice):
         raise ValueError("empty DJ recording")
+    if under_db is not None:
+        out = music * 10 ** (_duck_amount(len(music), i, i + len(voice), from_start) * under_db / 20)[:, None]
+        out[i:i + len(voice)] += voice
+        return out
     bed = music[i:i + len(voice)]
     # One attenuation for the phrase. Use the loudest 200 ms of music against
     # active speech, so a quiet intro cannot disguise a loud chorus.
@@ -139,7 +147,8 @@ def _voice_info(mode: str, start: float, voice: np.ndarray) -> dict:
 
 
 def _voiced_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, mode: str, keylock: bool,
-                       stems: dict | None, earliest_a_sec: float, gain: float = 1.0) -> tuple[np.ndarray, dict]:
+                       stems: dict | None, earliest_a_sec: float, gain: float = 1.0,
+                       under_db: float | None = None) -> tuple[np.ndarray, dict]:
     """The plan's transition with the voice laid into it (see the module doc),
     the clip widened into A (not before earliest_a_sec) and C where the voice
     needs more room than it has."""
@@ -156,11 +165,11 @@ def _voiced_transition(plan: dict, path_a: str, path_c: str, voice: np.ndarray, 
     clip = transition_clip(plan, path_a, path_c, keylock, stems, before, after)
     expected = sum(round(seconds * RENDER_SR) for seconds in (bounds["duration_sec"], before, after))
     if len(clip) < expected:
-        raise ValueError("songs too short for DJ transition")
+        raise NoFit("songs too short for DJ transition")
     # A quiet instrumental break under the DJ should not pull down the voice.
     target = loudness_db(clip)
     voice = leveled(voice, target) * gain
-    out = _speech_mix(clip, voice, at)
+    out = _speech_mix(clip, voice, at, under_db=under_db)
     info = {"a_start_sec": (round(bounds["a_start_sec"] * RENDER_SR) - round(before * RENDER_SR)) / RENDER_SR,
             "duration_sec": len(clip) / RENDER_SR,
             "c_resume_sec": bounds["c_resume_sec"] + round(after * RENDER_SR) / RENDER_SR,
@@ -224,6 +233,46 @@ def _over_intro(c_audio: np.ndarray, voice: np.ndarray) -> tuple[np.ndarray, dic
                  "voice": _voice_info("over", INTRO_VOICE_AT_SEC, voice)}
 
 
+def music_bridge(c_audio: np.ndarray, voice: np.ndarray, tail: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+    """dj_over_music without a planned mix, for any length of speech: A's tail
+    (if any) crossfades into C from its start, which stays audible under the
+    voice and rises once it has ended. info has no a_start_sec: with a tail,
+    its last crossfade_sec are in the clip."""
+    sr = RENDER_SR
+    i = round(DUCK_ATTACK_SEC * sr)
+    total = i + len(voice) + round((DUCK_RELEASE_SEC + SEAM_SEC) * sr)
+    head = c_audio[:total]
+    music = np.zeros((total, 2))
+    music[:len(head)] = head
+    n = min(2 * sr, len(tail), len(head) // 2) if tail is not None else 0
+    if n:
+        music[:n] = crossfade(tail[-n:], head)
+    # As loud as the music it goes over, so a loud part late in a long speech does not cover it.
+    voice = leveled(voice, loudness_db(music[i:i + len(voice)]))
+    out = _speech_mix(music, voice, i / sr, under_db=MUSIC_UNDER_DB)
+    return limit_peaks(out), {"duration_sec": total / sr, "c_resume_sec": len(head) / sr, "crossfade_sec": n / sr,
+                              "strategy": DJ_OVER_MUSIC, "voice": _voice_info("over", i / sr, voice)}
+
+
+def voice_over_end(tail: np.ndarray, voice: np.ndarray, level_db: float | None) -> tuple[np.ndarray, int, dict]:
+    """A voice alone as dj_over_music: laid over the end of the song before it,
+    of which `tail` is the part not yet played. Returns the clip, where in the
+    tail it starts (sample) and its info. A tail shorter than the speech leaves
+    the rest of the voice alone."""
+    sr = RENDER_SR
+    i = round(DUCK_ATTACK_SEC * sr)
+    total = i + len(voice) + round((DUCK_RELEASE_SEC + SEAM_SEC) * sr)
+    start = max(0, len(tail) - total)
+    music = np.zeros((total, 2))
+    music[:len(tail) - start] = tail[start:]
+    # The song's level, or that of the end under the voice where it is louder.
+    levels = [level for level in (level_db, loudness_db(music[i:i + len(voice)])) if level is not None]
+    voice = leveled(voice, max(levels, default=None))
+    out = _speech_mix(music, voice, i / sr, under_db=MUSIC_UNDER_DB)
+    return limit_peaks(out), start, {"duration_sec": total / sr, "c_resume_sec": 0.0, "strategy": DJ_OVER_MUSIC,
+                                     "voice": _voice_info("over", i / sr, voice)}
+
+
 def voice_clip(voice_path: str, level_db: float | None) -> tuple[np.ndarray, dict]:
     """The voice alone (stereo float at RENDER_SR, peak limited) at level_db
     loudness, as it is if that is unknown, and its info: with no song, so
@@ -236,19 +285,28 @@ def voice_clip(voice_path: str, level_db: float | None) -> tuple[np.ndarray, dic
                                 "voice": _voice_info("only", 0.0, voice)}
 
 
-def intro_clip(c_audio: np.ndarray | None, voice: np.ndarray | None, mode: str | None) -> tuple[np.ndarray, dict]:
-    """Render from the decoded song so a live intro needs only one read."""
+def intro_clip(c_audio: np.ndarray | None, voice: np.ndarray | None, mode: str | None,
+               allowed: frozenset[str] | None = None) -> tuple[np.ndarray, dict]:
+    """Render from the decoded song so a live intro needs only one read. With a
+    list of allowed mix types, dj_over_music if listed, else the voice goes over
+    C only where dj_blend is listed, and before it where not."""
     if voice is None:
         return np.zeros((0, 2)), {"duration_sec": 0.0, "c_resume_sec": 0.0}
     if c_audio is None:
         raise ValueError("missing intro audio")
-    clip, info = _voice_then_c(c_audio, voice) if mode == "between" else _over_intro(c_audio, voice)
+    if allowed is not None and DJ_OVER_MUSIC in allowed:
+        clip, info = music_bridge(c_audio, voice)
+        del info["crossfade_sec"]
+        return clip, info
+    before = mode == "between" or not allows(allowed, "dj_blend")
+    clip, info = _voice_then_c(c_audio, voice) if before else _over_intro(c_audio, voice)
     return limit_peaks(clip), info
 
 
 def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, voice_path: str | None = None,
             voice_mode: str | None = None, keylock: bool = True, stems: dict | None = None,
-            earliest_a_sec: float = 0.0, *, voice: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+            earliest_a_sec: float = 0.0, *, voice: np.ndarray | None = None,
+            under_db: float | None = None) -> tuple[np.ndarray, dict]:
     """The clip (stereo float at RENDER_SR, peak limited) and its info (see the
     module doc). With A, `plan` is the transition to render, the voice (if any)
     laid into it with A used no earlier than earliest_a_sec. Without A and
@@ -265,7 +323,8 @@ def dj_clip(path_c: str, path_a: str | None = None, plan: dict | None = None, vo
             clip = transition_clip(plan, path_a, path_c, keylock, stems)
             info = transition_bounds(plan, keylock=keylock)
         else:
-            clip, info = _voiced_transition(plan, path_a, path_c, voice, voice_mode, keylock, stems, earliest_a_sec)
+            clip, info = _voiced_transition(plan, path_a, path_c, voice, voice_mode, keylock, stems, earliest_a_sec,
+                                            under_db=under_db)
     else:
         return intro_clip(load_audio(path_c) if voice is not None else None, voice, voice_mode)
     return limit_peaks(clip), info
