@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # datanest's DB (moon). Spectra UPDATEs the analysis result onto an existing
-# SoundFragment row and adds its stems as _files rows; it never deletes.
+# SoundFragment row, adds its stems as _files rows and its language label; it never
+# deletes.
 DB_HOST = os.environ.get("SPECTRA_DB_HOST", "127.0.0.1")
 DB_PORT = int(os.environ.get("SPECTRA_DB_PORT", "8572"))
 DB_NAME = os.environ.get("SPECTRA_DB_NAME", "moon")
@@ -110,6 +111,37 @@ def save_analysis(sound_fragment_id: str, metadata: dict) -> int:
 # Genre and label names by id, as aivox's MetadataEnricher keeps them: names
 # rarely change, so each is read once per process.
 _tag_names: dict[str, dict[str, str]] = {"__genres": {}, "__labels": {}}
+
+
+# Whisper's language code -> identifier of its sound_fragment label in __labels.
+LANGUAGE_LABELS = {
+    "af": "afrikaans", "ar": "arabic", "de": "german", "el": "greek", "en": "english", "eo": "esperanto",
+    "es": "spanish", "fr": "french", "hi": "hindi", "it": "italian", "ja": "japanese", "ka": "georgian",
+    "kk": "kazakh", "ko": "korean", "lv": "latvian", "pl": "polish", "pt": "portuguese", "ro": "romanian",
+    "ru": "russian", "tr": "turkish", "uk": "ukrainian", "zh": "chinese",
+}
+
+
+def add_language_label(sound_fragment_id: str, code: str) -> str | None:
+    """Put the language's label on the SoundFragment, keeping its other labels.
+    Returns the label's identifier; None if the language has none in __labels
+    (labels are not made here)."""
+    identifier = LANGUAGE_LABELS.get(code)
+    if identifier is None:
+        return None
+    conn = _connect()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM __labels WHERE identifier = %s AND category = 'sound_fragment'",
+                        (identifier,))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            cur.execute("INSERT INTO mixpla__sound_fragment_labels (id, label_id) VALUES (%s, %s) "
+                        "ON CONFLICT DO NOTHING", (sound_fragment_id, row[0]))
+            return identifier
+    finally:
+        conn.close()
 
 
 def get_song_tags(sound_fragment_id: str) -> tuple[list[str], list[str]]:

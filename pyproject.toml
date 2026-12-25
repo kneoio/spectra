@@ -26,11 +26,13 @@ panns = [
     "torch",
 ]
 # Stems (stems.py): Demucs separates songs into vocals, drums, bass and the rest.
+# faster-whisper (language.py) names the language of those vocals.
 # Install with: uv sync --extra stems (the Docker image does).
 stems = [
     "torch",
     "torchaudio",
     "demucs>=4.0.1",
+    "faster-whisper>=1.2.1",
 ]
 
 # Prefer CPU wheels for a lighter POC install (override if you have CUDA).

@@ -23,9 +23,10 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
+import language
 from analysis import analyze, get_model_bundle, is_music, beat_attacks, edge_listen, spectral_map
 from transition import transition_report
-from db import get_original_file_key, get_song_tags, save_analysis
+from db import add_language_label, get_original_file_key, get_song_tags, save_analysis
 from models_setup import ensure_models
 from storage import download_to_temp
 import live
@@ -909,6 +910,14 @@ def _store_stems(sound_fragment_id: str, path: str) -> None:
         logger.warning("Stems of SF=%s not made: %s", sound_fragment_id, e)
 
 
+def _label_language(sound_fragment_id: str, code: str) -> None:
+    try:
+        label = add_language_label(sound_fragment_id, code)
+        logger.info("Language of SF=%s is %s, label %s", sound_fragment_id, code, label or "missing")
+    except Exception as e:
+        logger.warning("Language label of SF=%s not set: %s", sound_fragment_id, e)
+
+
 def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
     local_path, is_temp = None, False
     try:
@@ -918,6 +927,12 @@ def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
         updated = save_analysis(sound_fragment_id, result)
         if updated:
             logger.info("Analyzed and stored SF=%s (temp=%s)", sound_fragment_id, is_temp)
+            # Saved first: the language is slow and heavy, and must not cost the rest.
+            sung = language.detect(local_path)
+            if sung:
+                save_analysis(sound_fragment_id, result | {"language": sung})
+                if sung["code"]:
+                    _label_language(sound_fragment_id, sung["code"])
             _store_stems(sound_fragment_id, local_path)
         else:
             logger.warning("SF=%s not found in DB; analysis discarded", sound_fragment_id)
