@@ -99,6 +99,11 @@ def _verdict(heard: list[dict[str, float]]) -> dict:
     """From each window's language probabilities: {"status", "code", "confidence"}."""
     if not heard:
         return {"status": "no_vocals", "code": None, "confidence": None}
+    # Whisper splits Norwegian into Bokmal ("no") and Nynorsk ("nn").
+    heard = [dict(p) for p in heard]
+    for p in heard:
+        if "nn" in p:
+            p["no"] = p.get("no", 0.0) + p.pop("nn")
     mean = {code: sum(p.get(code, 0.0) for p in heard) / len(heard) for code in set().union(*heard)}
     code = max(mean, key=mean.get)
     sure = mean[code] >= MIN_CONFIDENCE and all(max(p, key=p.get) == code for p in heard)

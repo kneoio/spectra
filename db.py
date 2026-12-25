@@ -118,7 +118,8 @@ LANGUAGE_LABELS = {
     "af": "afrikaans", "ar": "arabic", "de": "german", "el": "greek", "en": "english", "eo": "esperanto",
     "es": "spanish", "fr": "french", "hi": "hindi", "it": "italian", "ja": "japanese", "ka": "georgian",
     "kk": "kazakh", "ko": "korean", "lv": "latvian", "pl": "polish", "pt": "portuguese", "ro": "romanian",
-    "ru": "russian", "tr": "turkish", "uk": "ukrainian", "zh": "chinese",
+    "ru": "russian", "tr": "turkish", "uk": "ukrainian", "zh": "chinese", "da": "danish", "no": "norwegian",
+    "sv": "swedish", "fi": "finnish", "et": "estonian", "lt": "lithuanian",
 }
 
 
