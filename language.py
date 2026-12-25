@@ -6,6 +6,8 @@ otherwise the song is "unknown". Whisper names languages, not their variants
 Needs the stems extra (torch, demucs, faster-whisper); without it there is no
 language."""
 
+import ctypes
+import gc
 import importlib.util
 import logging
 import os
@@ -44,6 +46,20 @@ def _get_model():
         from faster_whisper import WhisperModel
         _model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=stems.THREADS)
     return _model
+
+
+def _unload_model() -> None:
+    """Give Whisper's memory (~1.7 GB) back between songs; it loads again from
+    disk in seconds."""
+    global _model
+    if _model is None:
+        return
+    _model = None
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc: the allocator keeps what it freed
 
 
 def _sung_windows(path: str) -> list[float]:
@@ -109,3 +125,5 @@ def detect(path: str) -> dict | None:
     except Exception as e:
         logger.warning("Language of %s not detected: %s", path, e)
         return None
+    finally:
+        _unload_model()
