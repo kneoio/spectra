@@ -108,11 +108,6 @@ def save_analysis(sound_fragment_id: str, metadata: dict) -> int:
         conn.close()
 
 
-# Genre and label names by id, as aivox's MetadataEnricher keeps them: names
-# rarely change, so each is read once per process.
-_tag_names: dict[str, dict[str, str]] = {"__genres": {}, "__labels": {}}
-
-
 # Whisper's language code -> identifier of its sound_fragment label in __labels.
 LANGUAGE_LABELS = {
     "af": "afrikaans", "ar": "arabic", "de": "german", "el": "greek", "en": "english", "eo": "esperanto",
@@ -145,33 +140,59 @@ def add_language_label(sound_fragment_id: str, code: str) -> str | None:
         conn.close()
 
 
-def get_song_tags(sound_fragment_id: str) -> tuple[list[str], list[str]]:
-    """(genres, labels) of a SoundFragment by name, as aivox lists them in its
-    playlist: genre ids from mixpla__sound_fragment_genres ordered by genre
-    identifier, label ids from mixpla__sound_fragment_labels, each named by
-    the identifier in __genres / __labels; ids without a name are left out."""
+def get_song_tags(sound_fragment_id: str) -> dict:
+    """What the playlist says about a SoundFragment for the player's pills, as
+    aivox lists it: the genres and labels people gave it, by name (`genres`,
+    `labels`) and with their colors (`genreTags`, `labelTags`), and what the
+    analysis measured (`analysis`). Empty parts are left out."""
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT g.id FROM __genres g JOIN mixpla__sound_fragment_genres sfg ON g.id = sfg.genre_id "
+                "SELECT g.identifier, g.color, g.font_color FROM __genres g "
+                "JOIN mixpla__sound_fragment_genres sfg ON g.id = sfg.genre_id "
                 "WHERE sfg.sound_fragment_id = %s ORDER BY g.identifier",
                 (sound_fragment_id,),
             )
-            genre_ids = [str(r[0]) for r in cur.fetchall()]
-            cur.execute("SELECT label_id FROM mixpla__sound_fragment_labels WHERE id = %s", (sound_fragment_id,))
-            label_ids = [str(r[0]) for r in cur.fetchall()]
-            return _names(cur, "__genres", genre_ids), _names(cur, "__labels", label_ids)
+            genres = _tags(cur.fetchall())
+            cur.execute(
+                "SELECT l.identifier, l.color, l.font_color FROM mixpla__sound_fragment_labels sfl "
+                "JOIN __labels l ON l.id = sfl.label_id WHERE sfl.id = %s",
+                (sound_fragment_id,),
+            )
+            labels = _tags(cur.fetchall())
+            cur.execute(f"SELECT add_info FROM {SF_TABLE} WHERE id = %s", (sound_fragment_id,))
+            row = cur.fetchone()
     finally:
         conn.close()
+    found = {
+        "genres": [t["identifier"] for t in genres],
+        "labels": [t["identifier"] for t in labels],
+        "genreTags": genres,
+        "labelTags": labels,
+        "analysis": _analysis_summary(row[0] if row else None),
+    }
+    return {key: value for key, value in found.items() if value}
 
 
-def _names(cur, table: str, ids: list[str]) -> list[str]:
-    cache = _tag_names[table]
-    for i in ids:
-        if i not in cache:
-            cur.execute(f"SELECT identifier FROM {table} WHERE id = %s", (i,))
-            row = cur.fetchone()
-            if row and row[0]:
-                cache[i] = row[0]
-    return [cache[i] for i in ids if i in cache]
+def _tags(rows) -> list[dict]:
+    return [
+        {key: value for key, value in (("identifier", name), ("color", color), ("fontColor", font)) if value}
+        for name, color, font in rows if name
+    ]
+
+
+def _analysis_summary(add_info) -> dict | None:
+    """The part of the stored analysis the player draws as pills: tempo, key,
+    the first guessed genre and the moods."""
+    if not isinstance(add_info, dict):
+        return None
+    if not all(add_info.get(key) for key in ("bpm", "key", "scale", "top_genres", "moods")):
+        return None
+    return {
+        "bpm": add_info["bpm"],
+        "key": add_info["key"],
+        "scale": add_info["scale"],
+        "top_genres": [{"genre": add_info["top_genres"][0]["genre"]}],
+        "moods": add_info["moods"],
+    }

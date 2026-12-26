@@ -108,7 +108,7 @@ class Hooks:
     fragment_exists: Callable[[str], bool]
     resolve_file: Callable[[str], tuple[str, bool]]
     plan: Callable[..., tuple[dict, dict | None]]
-    song_tags: Callable[[str], tuple[list[str], list[str]]] = lambda fragment_id: ([], [])
+    song_tags: Callable[[str], dict] = lambda fragment_id: {}
 
 
 _hooks: Hooks | None = None
@@ -141,8 +141,7 @@ class Item:
     title: str | None = None  # the song's title, artist and slug, written into the playlist for the player
     artist: str | None = None
     slug_name: str | None = None
-    genres: list[str] = field(default_factory=list)  # the song's genres and labels by name, for the playlist
-    labels: list[str] = field(default_factory=list)
+    tags: dict = field(default_factory=dict)  # the song's genres, labels and analysis, for the playlist
     remaining_sec: int | None = None  # estimated party time left from this item's start, from jesoos
     level_db: float | None = None  # a voice alone is brought to this loudness, that of the song before it
     length_sec: float | None = None  # estimated stream length of the item, set when it is rendered
@@ -577,7 +576,7 @@ class Session:
                 if item is not None:
                     if item.item_id != shown:
                         song = {"title": item.title or "", "artist": item.artist or "", "slugName": item.slug_name or ""}
-                        song.update({k: v for k, v in (("genres", item.genres), ("labels", item.labels)) if v})
+                        song.update(item.tags)
                         out.append("#EXT-X-CUSTOM-SONG:" + json.dumps(song, ensure_ascii=False, separators=(",", ":")))
                         daterange = self._daterange(item)
                         if daterange:
@@ -952,15 +951,15 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
         logger.warning("Live [%s] item [%s] %s refused: %s %s", slug, ref, request.item_id, e.status_code, e.detail)
         raise
     try:
-        genres, labels = await run_in_threadpool(_hooks.song_tags, request.fragment_id) if request.fragment_id else ([], [])
+        tags = await run_in_threadpool(_hooks.song_tags, request.fragment_id) if request.fragment_id else {}
     except Exception as e:
         # The playlist then lists the song without them, as aivox does.
         logger.warning("Live [%s] item [%s] %s: no genres or labels: %s", slug, ref, request.item_id, e)
-        genres, labels = [], []
+        tags = {}
     item = Item(item_id=request.item_id, fragment_id=request.fragment_id, tts_path=tts,
                 voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation,
                 title=request.title, artist=request.artist, slug_name=request.slug_name,
-                genres=genres, labels=labels, remaining_sec=request.remaining_sec)
+                tags=tags, remaining_sec=request.remaining_sec)
     s.items.append(item)
     s.pending.append(item)
     return {"item_id": item.item_id, "queued_item_ids": s.status()["queued_item_ids"]}
