@@ -304,7 +304,7 @@ def _throw(a: np.ndarray, parts: dict[str, np.ndarray], throw: dict, sr: int) ->
     """Add to a (from A's mix start) a reverb of its voice and melodies, as they
     are from from_sec to to_sec, ringing on after them."""
     start, cut = int(round(throw["from_sec"] * sr)), min(int(round(throw["to_sec"] * sr)), len(a))
-    source = parts["vocals"] + parts["other"]
+    source = sum(parts[name] for name in throw["stems"])
     if cut - start < sr // 4 or rms(source[start:cut]) < 1e-4:
         return
     effect = {"decay_sec": throw["decay_sec"], "level": throw["level"], "drastic": True,

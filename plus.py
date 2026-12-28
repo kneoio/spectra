@@ -40,7 +40,7 @@ STUTTER_OPEN = 0.55
 EDGE_SEC = 0.005
 
 BLENDS = ("beat_match", "stem_blend", "extended_stem_blend", "tempo_ramp")
-DROPS = ("tape_stop", "beat_roll", "noise_riser")
+DROPS = ("tape_stop", "beat_roll", "noise_riser", "chop_drop")
 HOLDS = ("kick_hold", "bass_hold", "snare_hold", "pad_hold", "pad_blend")
 LAYERS = {
     **{s: ("sweep", "drop") for s in BLENDS},
@@ -51,6 +51,8 @@ LAYERS = {
     "tape_stop": ("sweep", "stutter", "riser"),
     "beat_roll": ("riser", "tail_sweep"),
     "noise_riser": ("roll",),
+    "mashup": ("sweep", "drop"),
+    "chop_drop": ("bigger",),
 }
 
 
@@ -119,7 +121,7 @@ def choose(plan: dict, c_track: Track) -> dict:
     effect = a.get("effect") or {}
     end = length
     if base in DROPS:
-        run = (effect["brake_sec"] if base == "tape_stop" else effect["rise_sec"] if base == "noise_riser"
+        run = (effect["run_sec"] if base == "chop_drop" else effect["brake_sec"] if base == "tape_stop" else effect["rise_sec"] if base == "noise_riser"
                else sum(beats * times for beats, times in effect["pattern"]) * effect["beat_sec"])
         end = effect["cut_sec"] + run - a["mix_start_sec"]
     name = plus_name(base)
@@ -127,6 +129,8 @@ def choose(plan: dict, c_track: Track) -> dict:
         ring = effect | {"level": round(effect["level"] * BIGGER_LEVEL, 3)}
         if ring["kind"] == "reverb":
             ring["decay_sec"] = round(ring["decay_sec"] * BIGGER_DECAY, 2)
+        elif ring["kind"] == "chop":
+            ring["octaves"] = 2  # the pieces climb twice as high
         else:
             ring["feedback"] = round(min(ring["feedback"] + 0.03, 0.95), 3)
         if drop is not None:

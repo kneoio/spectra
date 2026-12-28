@@ -27,7 +27,7 @@ import numpy as np
 
 from detect import BASS_LOOP_BEATS, drumminess, fade_start, find_groove, find_snare, pad_at_end, pad_at_start
 from dsp import ramp_time
-from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MUTE_DB,
+from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MIX_TYPES, MUTE_DB,
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
                    NoFit, allows, allows_either, _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
                    swap_points, two_fades,
@@ -101,8 +101,9 @@ ENDINGS = {
     "tape_stop": (0.2, 1.0, False),
     "beat_roll": (0.2, 1.0, True),
     "riser": (0.8, 1.2, False),
+    "chop": (0.5, 1.5, True),
 }
-DROPS = ("tape_stop", "beat_roll", "riser")
+DROPS = ("tape_stop", "beat_roll", "riser", "chop")
 DROP_CLASH = 2.0
 # Drops: C's pickup before its first downbeat may play under A's last this many
 # beats; C's drums must start within a bar of it; the clip goes on this many beats into C.
@@ -114,6 +115,10 @@ TAPE_STOP_BEATS = [2, 4, 4]
 # the drastic one is two bars long.
 BEAT_ROLLS = [[[1, 2], [0.5, 2], [0.25, 4], [0.125, 8]], [[1, 1], [0.5, 2], [0.25, 4], [0.125, 8]]]
 BIG_BEAT_ROLL = [[2, 1], [1, 2], [0.5, 4], [0.25, 8]]
+# Chop drop: seven beats of ever shorter and higher pieces under rising noise, then a beat of nothing.
+CHOP = [[1, 3], [0.5, 4], [0.25, 4], [0.125, 8]]
+CHOP_GAP_BEATS = 1
+CHOP_RISER_LEVEL = 0.8
 # Stem blend: a stem is playing in a beat where it is at most this far below the
 # song; C's drums and bass take over on a bar line at least this many beats
 # from the end; a voice is faded out over this many beats.
@@ -129,6 +134,12 @@ STEM_THROW_BEATS = 2
 STEM_THROW_LEVEL = 0.7
 STEM_THROW_DECAY_SEC = 8.0
 STEM_CUT_SEC = 0.01
+# Where A sings in this share of the beats and the keys go together, a stem blend
+# may be a mashup instead: A's voice alone over the whole of C but its voice.
+MASHUP_VOICE_SHARE = 0.5
+MASHUP_CHANCE = 0.6
+MASHUP_DRUMS_SHARE = 0.75
+MASHUP_BASS_SHARE = 0.5
 # Extended stem blend: where the match is near perfect and A's rhythm repeats bar
 # after bar, A's last bars before the swap (four, two or one) are played again
 # for one of EXTEND_BEATS more beats, without A's voice, while C's drums join
@@ -150,11 +161,12 @@ EXTEND_C_DRUMS_DB = -9.0
 EXTEND_ENVELOPE_STEPS = 4
 # Names of the endings in the notes of plan_transition.
 ENDING_NAMES = {"reverb": "Reverb", "echo": "Echo", "filter": "Filter Sweep", "tape_stop": "Tape Stop",
-                "beat_roll": "Beat Roll", "riser": "Noise Riser"}
+                "beat_roll": "Beat Roll", "riser": "Noise Riser",
+                "chop": "Chop Drop"}
 ENDING_STRATEGIES = {"reverb": (Strategy.REVERB_OUT, Strategy.BIG_REVERB_OUT),
                      "echo": (Strategy.ECHO_OUT, Strategy.BIG_ECHO_OUT), "filter": (Strategy.FILTER_SWEEP,),
                      "tape_stop": (Strategy.TAPE_STOP,), "beat_roll": (Strategy.BEAT_ROLL,),
-                     "riser": (Strategy.NOISE_RISER,)}
+                     "riser": (Strategy.NOISE_RISER,), "chop": (Strategy.CHOP_DROP,)}
 # Noise riser: this many beats of rising noise (the drastic one longer), this
 # loud against A at its peak.
 RISER_BEATS = 8
@@ -193,7 +205,8 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     `note` is told, in words, how the choice goes. stems_a and stems_c are the
     stems of A's tail and C's head (stems.EdgeStems), where known. With
     `allowed`, only those strategies; NoFit if none of them fits. Without
-    with_plus (a clip the DJ speaks over) never a plus version."""
+    with_plus (a clip the DJ speaks over) never a plus version, mashup or chop
+    drop."""
     tell = note or (lambda text: None)
     reasons: list[str] = []
 
@@ -201,6 +214,8 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
         reasons.append(text)
         tell(text)
 
+    if not with_plus:  # nor a voice or a chopped beat under the DJ
+        allowed = frozenset(MIX_TYPES if allowed is None else allowed) - {Strategy.MASHUP, Strategy.CHOP_DROP}
     taste = Taste(music_a, music_c)
     plan = _choose(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c, allowed)
     # The AI decided only where its view of the music changed the choice: the
@@ -366,8 +381,18 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
               if j == beats or not on_a["vocals"][j]]
     voice_out = max(pauses) if pauses else max(last_voice, VOICE_FADE_BEATS)
 
-    if not loop and allows_either(allowed, Strategy.STEM_BLEND):
-        return _stem_drop_plan(plan, beats, beat, first_drums, keys_clash(a, c), note)
+    if not loop:
+        clash = keys_clash(a, c)
+        # A mashup needs a voice worth hearing over C, in a key that goes with it.
+        mashup = (allows_either(allowed, Strategy.MASHUP) and beats >= STEM_BEATS and not clash
+                  and on_a["vocals"][:beats - beats // 4].mean() >= MASHUP_VOICE_SHARE
+                  # The voice needs C's beat under it from the first moment.
+                  and on_c["drums"][0] and on_c["drums"][:beats - beats // 4].mean() >= MASHUP_DRUMS_SHARE
+                  and on_c["bass"][:beats - beats // 4].mean() >= MASHUP_BASS_SHARE
+                  and (not allows_either(allowed, Strategy.STEM_BLEND)
+                       or _variation(a, c, "mashup").random() < MASHUP_CHANCE))
+        if mashup or allows_either(allowed, Strategy.STEM_BLEND):
+            return _stem_drop_plan(plan, beats, beat, first_drums, clash, note, mashup)
     extra = loop["repeats"] * (loop["to_sec"] - loop["from_sec"]) if loop else 0.0
     t = lambda j: j * beat  # noqa: E731
     at_swap = t(swap) + extra  # the swap, after A's bars played again
@@ -442,7 +467,7 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
 
 
 def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash: bool,
-                    note: Callable[[str], None]) -> dict:
+                    note: Callable[[str], None], mashup: bool = False) -> dict:
     """A stem blend you can hear. C's drums cut in over A's for its voice and melodies
     to ride on, C's bass takes over under them, then everything stops for a beat but
     the echo of A's voice, and the whole of C drops in."""
@@ -453,6 +478,8 @@ def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash
     drop = bar(beats - max(BEATS_PER_BAR, beats // 4))
     drums = min(int(np.ceil(first_drums / BEATS_PER_BAR)) * BEATS_PER_BAR, drop - BEATS_PER_BAR)
     bass = min(max(bar((drums + drop) / 2), drums + BEATS_PER_BAR), drop)
+    if mashup:  # all of C but its voice, from the start
+        drums = bass = 0
     t_drums, t_bass, t_drop = drums * beat, bass * beat, drop * beat
     gap = t_drop - STEM_GAP_BEATS * beat
     # In a short blend there is no bar for C's bass before the drop: A's holds until the stop.
@@ -484,11 +511,19 @@ def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash
             "vocals": curve(False, (t_drop, True)),
         },
     }
+    strategy = Strategy.STEM_BLEND
+    if mashup:
+        strategy = Strategy.MASHUP
+        for name in ("drums", "bass", "other"):
+            stem_automation["a"][name] = curve(True, (0.0, False))
+            stem_automation["c"][name] = curve(True, (gap, False), (t_drop, True))
     note(f"Both songs have stems: C's beat takes over under A on beat {drums + 1} of {beats}, "
          f"and C drops in whole on beat {drop + 1}")
-    plan |= {"strategy": Strategy.STEM_BLEND.value, "strategy_name": Strategy.STEM_BLEND.label,
+    plan |= {"strategy": strategy.value, "strategy_name": strategy.label,
              "stem_automation": stem_automation, "stem_drop_sec": round(t_drop, 3),
              "stem_throw": {"from_sec": round(max(gap - STEM_THROW_BEATS * beat, 0.0), 3), "to_sec": round(gap, 3),
+                            # No echo of melodies that had already gone.
+                            "stems": ["vocals"] if mashup or (clash and early_bass) else ["vocals", "other"],
                             "level": STEM_THROW_LEVEL, "decay_sec": STEM_THROW_DECAY_SEC}}
     return plan
 
@@ -923,7 +958,7 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
         weight = soft_weight if soft else drummy_weight
         if (weight > 0 and (steady or not needs_steady)
                 and any(allows_either(allowed, name) for name in ENDING_STRATEGIES[kind])):
-            weights[kind] = weight * taste.fit(kind) * (DROP_CLASH if clash and kind in DROPS else 1.0)
+            weights[kind] = weight * taste.fit("beat_roll" if kind == "chop" else kind) * (DROP_CLASH if clash and kind in DROPS else 1.0)
     pick = _variation(a, c, "ending")
     if weights:
         total = sum(weights.values())
@@ -943,6 +978,8 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
             plan = _tape_stop_plan(a, c, cut, c_in, beat)
         elif kind == "beat_roll":
             plan = _beat_roll_plan(a, c, cut, c_in, beat, drastic)
+        elif kind == "chop":
+            plan = _chop_plan(a, c, cut, c_in, beat)
         else:
             plan = _riser_plan(a, c, cut, c_in, beat, drastic)
         if plan:
@@ -1045,6 +1082,14 @@ def _beat_roll_plan(a: Track, c: Track, cut: float, c_in: float, beat: float, dr
     effect = {"kind": "beat_roll", "beat_sec": round(beat, 6), "pattern": pattern, "drastic": drastic,
               "tamed": False, "width": 0.0}
     return _drop_plan(Strategy.BEAT_ROLL, a, c, cut, c_in, beat, run, EFFECT_LEAD_BEATS * beat, effect)
+
+
+def _chop_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> dict | None:
+    """A's beat chopped ever faster and higher, a stop, and C drops in."""
+    run = (sum(beats * times for beats, times in CHOP) + CHOP_GAP_BEATS) * beat
+    effect = {"kind": "chop", "beat_sec": round(beat, 6), "pattern": CHOP, "run_sec": round(run, 4),
+              "level": CHOP_RISER_LEVEL, "drastic": True, "tamed": False, "width": 0.0}
+    return _drop_plan(Strategy.CHOP_DROP, a, c, cut, c_in, beat, run, EFFECT_LEAD_BEATS * beat, effect)
 
 
 def _riser_plan(a: Track, c: Track, cut: float, c_in: float, beat: float, drastic: bool) -> dict | None:

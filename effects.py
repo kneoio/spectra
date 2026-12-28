@@ -158,6 +158,33 @@ def beat_roll(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
     return sweep(out, sr, shape * ROLL_SWEEP, "high") * (1 + (ROLL_GAIN - 1) * shape)[:, None]
 
 
+def chop(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
+    """For run_sec: the sound at `at` cut into the pattern's ever shorter pieces,
+    each played higher than the last (an octave up by the end) under rising
+    noise; what is left of run_sec after the pattern is silent."""
+    beat = effect["beat_sec"]
+    out = np.zeros((int(round(effect["run_sec"] * sr)), 2))
+    beats_in_all = sum(beats * times for beats, times in effect["pattern"])
+    edge = int(ROLL_EDGE_SEC * sr)
+    pos = 0.0
+    for beats, times in effect["pattern"]:
+        size = int(round(beats * beat * sr))
+        for _ in range(times):
+            read = at + np.arange(size) * (1 + (2 ** effect.get("octaves", 1) - 1) * pos / beats_in_all)
+            piece = np.stack([np.interp(read, np.arange(len(a)), a[:, ch]) for ch in range(2)], axis=1)
+            piece[:edge] *= np.linspace(0, 1, edge)[:, None]
+            piece[size - edge:] *= np.linspace(1, 0, edge)[:, None]
+            start = int(round(pos * beat * sr))
+            out[start:start + size] += piece[:max(0, len(out) - start)]
+            pos += beats
+    n = min(int(round(beats_in_all * beat * sr)), len(out))
+    out[:n] = sweep(out[:n], sr, np.linspace(0, 1, n) ** 1.5 * ROLL_SWEEP, "high")
+    noise = riser(a, sr, at, {"rise_sec": n / sr, "beat_sec": beat, "level": effect["level"]})[:n]
+    noise[n - edge:] *= np.linspace(1, 0, edge)[:, None]
+    out[:n] += noise
+    return out
+
+
 def riser(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
     """Noise from sample `at`: rising from dark and quiet to bright over
     rise_sec, peaking at `level` against A there, then falling away dark over
@@ -215,6 +242,11 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
     if kind == "beat_roll":
         roll = beat_roll(a, sr, cut, effect)[:total - cut]
         out[cut:cut + len(roll)] = roll
+        return out
+
+    if kind == "chop":
+        chopped = chop(a, sr, cut, effect)[:total - cut]
+        out[cut:cut + len(chopped)] = chopped
         return out
 
     if kind == "riser":

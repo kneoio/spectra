@@ -96,7 +96,7 @@ class RenderTest(unittest.TestCase):
     def test_every_layer_renders_and_keeps_lengths(self):
         for base, layers in plus.LAYERS.items():
             effect = {"cut_sec": 12.0, "rise_sec": 4.0, "brake_sec": 1.0, "pattern": [[1, 2]], "beat_sec": 0.5,
-                      "level": 0.4, "kind": "reverb", "decay_sec": 10.0}
+                      "level": 0.4, "kind": "reverb", "decay_sec": 10.0, "run_sec": 4.0}
             a, c = probe(18, 300), probe(20, 500)
             a_out, c_out = plus.apply(a, c, SR, plus.choose(plan(base, effect=effect), C))
             self.assertEqual((len(a_out), len(c_out)), (len(a), len(c)), base)

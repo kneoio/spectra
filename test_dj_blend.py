@@ -8,6 +8,7 @@ import numpy as np
 import soundfile as sf
 
 import dj
+import effects
 import live
 import mixer
 import render
@@ -111,6 +112,26 @@ class SpeechTest(unittest.TestCase):
                     gain = np.delete(gain, np.r_[0:20, drop - 520:drop + 20])  # the cuts and the stop
                 self.assertGreater(gain.min(), .93)
                 self.assertAlmostEqual(gain[6000 if loop else 2000], 1, delta=.2)
+
+    def test_mashup_is_as_voice_alone_over_c_until_the_drop(self):
+        plan = mixer.plan_mix(edge(), edge())
+        plan["overlap_beats"] = 16
+        result = strategies._stem_drop_plan(plan, 16, 0.5, 0, False, lambda _: None, mashup=True)
+        curves = result["stem_automation"]
+        self.assertEqual(result["strategy"], "mashup")
+        at = 2000  # two seconds in, ms
+        for name in ("drums", "bass", "other"):
+            self.assertLess(render._stem_gain(curves["a"][name], 8000, 1000)[at], .01)
+            self.assertGreater(render._stem_gain(curves["c"][name], 8000, 1000)[at], .99)
+        self.assertGreater(render._stem_gain(curves["a"]["vocals"], 8000, 1000)[at], .99)
+        self.assertLess(render._stem_gain(curves["c"]["vocals"], 8000, 1000)[at], .01)
+
+    def test_chop_drop_ends_in_a_stop(self):
+        effect = {"beat_sec": 0.5, "pattern": strategies.CHOP, "run_sec": 4.0, "level": 0.8}
+        out = effects.chop(probe(8, 300), SR, 2 * SR, effect)
+        self.assertEqual(len(out), 4 * SR)
+        self.assertGreater(np.abs(out[:3 * SR]).max(), 0.1)
+        self.assertEqual(np.abs(out[int(3.5 * SR):]).max(), 0.0)
 
     def test_handoff_matches_actual_rendered_samples(self):
         x = probe(24, 455)
