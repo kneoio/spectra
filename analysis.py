@@ -211,6 +211,8 @@ GRID_WHOLE_FOCUS = 0.95
 GRID_MIN_FOCUS = 0.5
 GRID_DRIFT_SEC = 0.025
 GRID_PARTS = 3
+# Attacks this close together are one hit, when looking for the kick's place in the beat.
+GRID_PEAK_SEC = 0.012
 SNARE_PARITY_RATIO = 1.5
 
 # (low_hz, high_hz) per band, covering 0..sr/2.
@@ -257,6 +259,19 @@ def _low_onsets(seg: np.ndarray, sr: int) -> np.ndarray:
     return np.asarray(onsets) * hop / sr
 
 
+def _peak_phase(t: np.ndarray, weight: np.ndarray, period: float) -> float:
+    """Where in the beat the attacks pile up most: the kick's own time, which the
+    mean over every attack would pull towards the bass and the other hits."""
+    bins = int(period / ATTACK_HOP_SEC)
+    fold = np.bincount(((t / period) % 1 * bins).astype(int) % bins, weights=weight, minlength=bins)
+    near = int(GRID_PEAK_SEC / ATTACK_HOP_SEC)
+    around = np.arange(-near, near + 1)
+    smooth = sum(np.roll(fold, k) * (near + 1 - abs(k)) for k in around)
+    at = int(smooth.argmax())
+    part = fold[(at + around) % bins]
+    return ((at + 0.5 + float(part @ around / part.sum())) * period / bins) % period
+
+
 def fit_grid(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
     """(bpm, beats, focus, trusted): an even beat grid on the hits of the low end,
     near the tracker's tempo. Where no grid can be trusted, the tracker's own."""
@@ -282,7 +297,7 @@ def fit_grid(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> tuple[f
         tempo = float(round(tempo))
     whole = fit(tempo, every)
     period = 60 / tempo
-    phase = (np.angle(whole) / (2 * np.pi)) % 1 * period
+    phase = _peak_phase(t, weight, period)
     drift = []
     for k in range(GRID_PARTS):
         part = (t >= k * t[-1] / GRID_PARTS) & (t <= (k + 1) * t[-1] / GRID_PARTS)
