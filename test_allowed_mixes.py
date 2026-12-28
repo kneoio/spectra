@@ -10,6 +10,7 @@ import numpy as np
 import soundfile as sf
 from fastapi import HTTPException
 
+import analysis
 import dj
 import live
 import mixer
@@ -46,6 +47,38 @@ class ListTest(unittest.TestCase):
         with self.assertRaisesRegex(mixer.NoFit, "no allowed mix"):
             strategies._transition(a, c, edge(), edge(), {}, {}, "beats", None, None, strategies.Taste(None, None),
                                    lambda _: None, frozenset(["tape_stop"]))
+
+
+class UncertainBeatTest(unittest.TestCase):
+    """Songs whose beat grid is not certain are never mixed to the beat."""
+
+    @patch.object(strategies, "_groove_plan", lambda *_: None)
+    @patch.object(strategies, "_snare_plan", lambda *_: None)
+    def test_only_mixes_without_a_beat_are_planned(self):
+        unsure = edge() | {"grid_trusted": False}
+        for listed in (None, frozenset(["beat_match", "stem_blend", "tempo_ramp", "kick_hold", "echo_out",
+                                        "chop_drop", "beat_roll", "crossfade", "dj_over_music"])):
+            for a, c in ((unsure, edge()), (edge(), unsure)):
+                plan = strategies.plan_transition(a, c, {}, {}, allowed=listed)
+                self.assertIn(plan["strategy"], mixer.OFF_BEAT_TYPES)
+                self.assertFalse(plan["tempo_matched"])
+                self.assertEqual(plan["c"]["playback_rate"], 1.0)
+
+    def test_grid_is_fitted_to_the_kicks_or_not_trusted(self):
+        rate, period = 44100, 60 / 127
+        t = np.arange(int(.08 * rate)) / rate
+        kick = np.sin(2 * np.pi * 60 * t) * np.exp(-t * 60)
+        song = np.zeros(30 * rate, np.float32)
+        for at in np.arange(.2, 29.8, period):
+            song[int(at * rate):int(at * rate) + len(kick)] += kick
+        # A tracker a little fast, and half a tenth of a second late.
+        bpm, beats, _, trusted = analysis.fit_grid(song, rate, 128.4, np.arange(.3, 29, 60 / 128.4))
+        self.assertTrue(trusted)
+        self.assertEqual(bpm, 127.0)
+        apart = (beats - .2 + period / 2) % period - period / 2
+        self.assertLess(np.abs(apart).max(), .02)
+        noise = np.random.default_rng(1).normal(0, .1, 30 * rate).astype(np.float32)
+        self.assertFalse(analysis.fit_grid(noise, rate, 120, np.arange(0, 29, .5))[3])
 
 
 class OverMusicTest(unittest.TestCase):

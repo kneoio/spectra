@@ -199,6 +199,18 @@ CHROMA_HZ = (100.0, 5000.0)
 # Bars are found from how much the chords of the beats before and after differ.
 DOWNBEAT_WINDOW_BEATS = 4
 BEATS_PER_BAR = 4
+# The beat tracker's beats may sit well off the kicks, and its tempo be a little
+# wrong, so the grid is fitted to the low-end attacks: the tempo within this
+# share of the tracker's, searched in these steps. A tempo this close to a whole
+# number is that number, if the whole one fits nearly (GRID_WHOLE_FOCUS) as well. The grid is trusted only where this share of the attacks
+# agrees on it, and each part of the segment puts it within GRID_DRIFT_SEC.
+GRID_TEMPO_RANGE = 0.03
+GRID_TEMPO_STEP = 0.01
+GRID_WHOLE_BPM = 0.15
+GRID_WHOLE_FOCUS = 0.95
+GRID_MIN_FOCUS = 0.5
+GRID_DRIFT_SEC = 0.025
+GRID_PARTS = 3
 SNARE_PARITY_RATIO = 1.5
 
 # (low_hz, high_hz) per band, covering 0..sr/2.
@@ -245,6 +257,43 @@ def _low_onsets(seg: np.ndarray, sr: int) -> np.ndarray:
     return np.asarray(onsets) * hop / sr
 
 
+def fit_grid(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
+    """(bpm, beats, focus, trusted): an even beat grid on the hits of the low end,
+    near the tracker's tempo. Where no grid can be trusted, the tracker's own."""
+    hop = int(ATTACK_HOP_SEC * sr)
+    low = _band_level(seg.astype(np.float64), sr, LOW_ATTACK_BAND_HZ, hop)
+    if bpm <= 0 or len(low) < 2 or low.max() <= 0:
+        return bpm, beats, 0.0, False
+    rise = np.maximum(0, np.diff(np.log(low + 1e-3 * low.max() + 1e-12), prepend=0))
+    rise[0] = 0
+    at = np.flatnonzero(rise > 0)
+    t, weight = at * hop / sr, rise[at] ** 2  # squared: the kicks, not the rumble
+    if not weight.sum():
+        return bpm, beats, 0.0, False
+
+    def fit(tempo: float, part: np.ndarray) -> complex:
+        return complex(np.sum(weight[part] * np.exp(2j * np.pi * t[part] * tempo / 60)) / max(weight[part].sum(), 1e-12))
+
+    every = np.ones(len(t), bool)
+    tempos = np.arange(bpm * (1 - GRID_TEMPO_RANGE), bpm * (1 + GRID_TEMPO_RANGE), GRID_TEMPO_STEP)
+    tempo = float(max(tempos, key=lambda x: abs(fit(x, every))))
+    if (abs(tempo - round(tempo)) < GRID_WHOLE_BPM
+            and abs(fit(round(tempo), every)) >= GRID_WHOLE_FOCUS * abs(fit(tempo, every))):
+        tempo = float(round(tempo))
+    whole = fit(tempo, every)
+    period = 60 / tempo
+    phase = (np.angle(whole) / (2 * np.pi)) % 1 * period
+    drift = []
+    for k in range(GRID_PARTS):
+        part = (t >= k * t[-1] / GRID_PARTS) & (t <= (k + 1) * t[-1] / GRID_PARTS)
+        if weight[part].sum() > 0.05 * weight.sum():  # a part without drums says nothing
+            drift.append(abs(np.angle(fit(tempo, part) * np.conj(whole))) / (2 * np.pi) * period)
+    trusted = bool(abs(whole) >= GRID_MIN_FOCUS and drift and max(drift) <= GRID_DRIFT_SEC)
+    if not trusted:
+        return bpm, beats, float(abs(whole)), False
+    return tempo, np.arange(phase, len(seg) / sr, period), float(abs(whole)), True
+
+
 def spectral_map(path: str, segment: str, seconds: float) -> dict:
     """Band-energy + rhythm time series for the given edge (head/tail) of a
     track, in the schema mixer.Track expects: per-frame band levels_db and
@@ -287,6 +336,8 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
 
     bpm, beats, beats_confidence, _, _ = es.RhythmExtractor2013(method="multifeature")(seg)
 
+    bpm, beats, grid_focus, grid_trusted = fit_grid(seg, sr, float(bpm), np.asarray(beats, dtype=float))
+
     low_onsets = _low_onsets(seg, sr)
 
     key, scale, key_strength = es.KeyExtractor()(seg)
@@ -312,6 +363,8 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
         "key": key,
         "scale": scale,
         "key_strength": round(float(key_strength), 3),
+        "grid_focus": round(grid_focus, 3),
+        "grid_trusted": grid_trusted,
         "downbeat_sec": None if downbeat is None else round(downbeat, 4),
         "downbeat_confidence": round(downbeat_sure, 3),
     }

@@ -104,6 +104,11 @@ DJ_BRIDGE = "dj_bridge"  # the voice alone between the songs
 DJ_OVER_MUSIC = "dj_over_music"  # the music stays clearly audible under the voice; only used when listed
 MIX_TYPES = (*(s.value for s in Strategy), DJ_BRIDGE, DJ_OVER_MUSIC)
 
+# The mixes that do not need the two songs' beats to be known for sure.
+OFF_BEAT = (Strategy.CROSSFADE, Strategy.DJ_BLEND, Strategy.PAD_HOLD, Strategy.PAD_BLEND, Strategy.REVERB_OUT,
+            Strategy.BIG_REVERB_OUT, Strategy.FILTER_SWEEP, Strategy.TAPE_STOP, Strategy.NOISE_RISER)
+OFF_BEAT_TYPES = frozenset((*OFF_BEAT, *(f"{s}_plus" for s in OFF_BEAT), DJ_BRIDGE, DJ_OVER_MUSIC))
+
 
 class NoFit(ValueError):
     """This kind of mix cannot be made of these songs."""
@@ -150,6 +155,9 @@ class Track:
         self.beats = np.asarray(m["beats"], dtype=float)
         self.low_onsets = np.asarray(m.get("low_onsets", []), dtype=float)
         self.bpm = float(m["bpm"])
+        # Whether the beats sit on the song's hits (analysis.fit_grid). Without
+        # that, nothing is mixed to the beat.
+        self.trusted = bool(m.get("grid_trusted", True))
         self.duration = float(m.get("file_duration_sec", self.times[-1]))
         self.key = m["key"]
         self.scale = m["scale"]
@@ -507,6 +515,8 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
     if a.bpm <= 0 or c.bpm <= 0:
         raise NoFit("no tempo found in the outgoing or incoming track")
     rate, tempo_matched = tempo_rate(a.bpm, c.bpm, max_speedup)
+    if not (a.trusted and c.trusted):
+        rate, tempo_matched = 1.0, False
     beat = 60 / a.bpm
     _, a_end = _content_bounds(a)
     c_start, _ = _content_bounds(c)
