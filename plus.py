@@ -17,16 +17,22 @@ BASS_IN_DB = -3.0
 # C has its bass in a bar whose low band is at most this far below its loudest bar.
 BASS_THERE_DB = 10.0
 # C is highpassed this far (see effects.sweep) until the drop, where its low end slams in.
-C_HELD_BACK = 0.6
+C_HELD_BACK = 0.85
 # Both songs cut out for this many beats right before the drop, so it hits.
-GAP_BEATS = 0.5
+GAP_BEATS = 1.0
 DROP_JOIN_SEC = 0.01
 # How far A's sweep goes, and how much it rings at its cutoff.
-SWEEP_TO = 0.75
-TAIL_SWEEP_TO = 0.8
-RESONANCE = 3.0
-RISER_LEVEL = 0.8
-RISER_BEATS = 8
+SWEEP_TO = 0.95
+TAIL_SWEEP_TO = 0.95
+RESONANCE = 5.0
+RISER_LEVEL = 1.3
+RISER_BEATS = 16
+# The sweep of a blend or hold without plus: A's low end goes once C's bass is in.
+BASE_SWEEP_TO = 0.75
+BASE_RESONANCE = 3.0
+# A plus ring-out is this much louder, and its reverb or echoes last longer.
+BIGGER_LEVEL = 1.4
+BIGGER_DECAY = 1.3
 ROLL = [[1, 1], [0.5, 2], [0.25, 4], [0.125, 8]]  # one bar
 # Stutter: over the last bar, eighths for two beats, then sixteenths.
 STUTTER = ((2, 0.5), (2, 0.25))
@@ -38,10 +44,11 @@ DROPS = ("tape_stop", "beat_roll", "noise_riser")
 HOLDS = ("kick_hold", "bass_hold", "snare_hold", "pad_hold", "pad_blend")
 LAYERS = {
     **{s: ("sweep", "drop") for s in BLENDS},
+    "stem_blend": ("sweep", "drop"),
     **{s: ("sweep", "drop", "riser") for s in HOLDS},
-    **{s: ("tail_sweep",) for s in ("echo_out", "big_echo_out", "reverb_out", "big_reverb_out")},
+    **{s: ("bigger", "drop", "riser") for s in ("echo_out", "big_echo_out", "reverb_out", "big_reverb_out")},
     "filter_sweep": ("sweep", "stutter", "drop"),
-    "tape_stop": ("riser",),
+    "tape_stop": ("sweep", "stutter", "riser"),
     "beat_roll": ("riser", "tail_sweep"),
     "noise_riser": ("roll",),
 }
@@ -99,8 +106,13 @@ def choose(plan: dict, c_track: Track) -> dict:
         beat = 60 / (a["bpm"] * a["ramp"]["rate"])
     else:
         beat = length / max(plan["overlap_beats"], 1)
-    layers = list(LAYERS[base])
-    drop = _drop(plan, c_track, length, beat) if "drop" in layers else None
+    # A stem blend that already drops C in only gets the noise up to it and a bigger echo.
+    own_drop = plan.get("stem_drop_sec")
+    layers = ["riser"] if own_drop is not None else list(LAYERS[base])
+    if own_drop is not None:
+        throw = plan["stem_throw"]
+        plan = plan | {"stem_throw": throw | {"level": round(throw["level"] * BIGGER_LEVEL, 3)}}
+    drop = own_drop if own_drop is not None else _drop(plan, c_track, length, beat) if "drop" in layers else None
     if drop is None and "drop" in layers:
         layers.remove("drop")
     # A drop (tape stop, beat roll, riser) ends A before the plan's stop, which is beats into C.
@@ -111,9 +123,30 @@ def choose(plan: dict, c_track: Track) -> dict:
                else sum(beats * times for beats, times in effect["pattern"]) * effect["beat_sec"])
         end = effect["cut_sec"] + run - a["mix_start_sec"]
     name = plus_name(base)
+    if "bigger" in layers:
+        ring = effect | {"level": round(effect["level"] * BIGGER_LEVEL, 3)}
+        if ring["kind"] == "reverb":
+            ring["decay_sec"] = round(ring["decay_sec"] * BIGGER_DECAY, 2)
+        else:
+            ring["feedback"] = round(min(ring["feedback"] + 0.03, 0.95), 3)
+        if drop is not None:
+            ring.pop("open_sec", None)  # C is held back until the drop instead
+        plan = plan | {"a": a | {"effect": ring}}
     return plan | {"strategy": name, "strategy_name": Strategy(name).label,
                    "plus": {"layers": layers, "drop_sec": round(float(end if drop is None else drop), 4),
                             "end_sec": round(float(min(end, length)), 4), "beat_sec": round(float(beat), 6)}}
+
+
+def shape(plan: dict) -> dict:
+    """A blend or hold without plus, with a filter on A once C's bass is in."""
+    if plan["strategy"] not in BLENDS + HOLDS or "stem_drop_sec" in plan:
+        return plan
+    a = plan["a"]
+    length = a["stop_sec"] - a["mix_start_sec"]
+    beat = 60 / (a["bpm"] * a["ramp"]["rate"]) if a.get("ramp") else length / max(plan["overlap_beats"], 1)
+    begin = max(0.0, min(_bass_in(plan), length - BEATS_PER_BAR * beat))
+    return plan | {"plus": {"layers": ["swap_sweep"], "drop_sec": round(float(begin), 4),
+                            "end_sec": round(float(length), 4), "beat_sec": round(float(beat), 6)}}
 
 
 def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -134,6 +167,9 @@ def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray
         noise = plan["a"]["effect"]
         cut = int(round(noise["cut_sec"] * sr))
         a[end - n:end] = roll + riser(a, sr, cut, noise)[end - n - cut:end - cut]
+    if "swap_sweep" in layers and stop > drop:
+        position = np.linspace(0, 1, stop - drop) * BASE_SWEEP_TO
+        a[drop:] = sweep(a[drop:], sr, position, "high", BASE_RESONANCE)
     if "sweep" in layers and drop > start:
         # Rising to the drop, then held there while A fades on its own curves.
         position = np.full(stop - start, SWEEP_TO)
@@ -143,10 +179,10 @@ def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray
         position = np.linspace(0, 1, stop - start) * TAIL_SWEEP_TO
         a[start:] = sweep(a[start:], sr, position, "high", RESONANCE)
     if "stutter" in layers:
-        _stutter(a, sr, start, beat)
+        _stutter(a[:end], sr, start, beat)
     if "riser" in layers:
         # Up to the drop of a blend or hold, else to where A ends.
-        peak = drop if "drop" in layers else end
+        peak = drop
         rise = min(int(round(RISER_BEATS * beat * sr)), peak - start)
         if rise > sr // 2:
             noise = riser(a, sr, peak - rise, {"rise_sec": rise / sr, "beat_sec": beat, "level": RISER_LEVEL})

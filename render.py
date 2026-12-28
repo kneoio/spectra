@@ -19,8 +19,8 @@ import pyrubberband as pyrb
 import soundfile as sf
 from scipy import ndimage, signal
 
-from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim, ramp_time
-from effects import end_with_effect, sweep
+from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim, ramp_time, rms
+from effects import end_with_effect, reverb_send, sweep
 from holds import held_a
 import plus
 
@@ -300,6 +300,18 @@ def _from_stems(original: np.ndarray, parts: dict[str, np.ndarray], curves: dict
     return out
 
 
+def _throw(a: np.ndarray, parts: dict[str, np.ndarray], throw: dict, sr: int) -> None:
+    """Add to a (from A's mix start) a reverb of its voice and melodies, as they
+    are from from_sec to to_sec, ringing on after them."""
+    start, cut = int(round(throw["from_sec"] * sr)), min(int(round(throw["to_sec"] * sr)), len(a))
+    source = parts["vocals"] + parts["other"]
+    if cut - start < sr // 4 or rms(source[start:cut]) < 1e-4:
+        return
+    effect = {"decay_sec": throw["decay_sec"], "level": throw["level"], "drastic": True,
+              "pan_path": [[0.0, 0.0], [1.0, 0.0]]}
+    a[start:] += reverb_send(source, sr, start, cut, effect, len(a) - start)
+
+
 def _stem_plan(plan: dict, stems: dict | None) -> bool:
     """The plan crossfades stems and they are all there, covering its overlap."""
     if not plan.get("stem_automation") or not stems or not stems.get("a") or not stems.get("c"):
@@ -371,6 +383,8 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
             parts = {name: pad_or_trim(looped(part, sr, start, loop), n) for name, part in parts.items()}
         a_mixed = a_audio.copy()
         a_mixed[i0:] = _from_stems(a_audio[i0:], parts, plan["stem_automation"]["a"], sr, join_at_end=False)
+        if plan.get("stem_throw"):
+            _throw(a_mixed[i0:], parts, plan["stem_throw"], sr)
     else:
         # A is left as it is (0 dB) until its mix starts, so only from a little before that is it split
         # into bands: doing it to the whole song took gigabytes.

@@ -11,19 +11,21 @@ WIDE_CROSSOVER_HZ = 250.0
 SWEEP_CUTOFFS_HZ = np.geomspace(60.0, 6000.0, 9)
 REVERB_PREDELAY_SEC = 0.02
 REVERB_SEED = 7
-REVERB_SEND_CURVE = 3.0
+REVERB_SEND_CURVE = 2.0
+# A big reverb is fed the whole way, so there is much more of A in it.
+BIG_REVERB_SEND_CURVE = 1.0
 REVERB_DRY_FADE_SEC = 0.25
 # A tape stop fades out over this last share of its brake.
 BRAKE_FADE_SHARE = 0.35
 # Beat roll: each repeat fades in and out this fast; A is highpassed up to this
 # far (see sweep) and turned up this much by the end.
 ROLL_EDGE_SEC = 0.003
-ROLL_SWEEP = 0.55
+ROLL_SWEEP = 0.75
 ROLL_GAIN = 1.15
 # Noise riser: the same noise every time; A is highpassed up to this far under
 # it; after the peak it falls away over this many beats.
 RISER_SEED = 11
-RISER_A_SWEEP = 0.4
+RISER_A_SWEEP = 0.7
 RISER_TAIL_BEATS = 2
 RISER_PEAK_SEC = 0.25
 
@@ -86,7 +88,7 @@ def reverb_send(a: np.ndarray, sr: int, start: int, cut: int, effect: dict, leng
     impulse = np.concatenate([np.zeros((int(REVERB_PREDELAY_SEC * sr), 2)), bright * 0.5 + dark])
     impulse = highpass(impulse, 220.0, sr)
 
-    source = a[start:cut] * (np.linspace(0, 1, cut - start) ** REVERB_SEND_CURVE)[:, None]
+    source = a[start:cut] * (np.linspace(0, 1, cut - start) ** (BIG_REVERB_SEND_CURVE if effect.get("drastic") else REVERB_SEND_CURVE))[:, None]
     wet = signal.fftconvolve(highpass(source, 180.0, sr), impulse, axes=0)[:length]
     out = np.zeros((length, 2))
     out[:len(wet)] = wet
@@ -192,6 +194,10 @@ def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str, resonance: fl
     return out
 
 
+# The filter sweep ending rings at its cutoff, this much on top.
+FILTER_RESONANCE = 2.5
+
+
 def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop_sec: float) -> np.ndarray:
     """A up to stop_sec with its effect: after cut_sec only the effect is left."""
     total = int(round(stop_sec * sr))
@@ -223,7 +229,7 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
 
     if kind == "filter":
         n = cut - start
-        out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** 0.8, "high")
+        out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** 0.8, "high", FILTER_RESONANCE)
         out[start:cut] = widen(out[start:cut], sr, np.linspace(0, effect["width"], n))
         return out
 

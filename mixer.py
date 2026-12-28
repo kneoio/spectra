@@ -491,7 +491,7 @@ def _automation(a: Track, c: Track, a_in: float, c_in: float, rate: float, beat:
 
 def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float = MAX_TEMPO_SHIFT,
              vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None, *,
-             dj_seconds: float | None = None) -> dict:
+             dj_seconds: float | None = None, min_beats: int = 0) -> dict:
     """The classic mix: the beat-aligned overlap (8 to 64 beats) where the low ends
     of A and C clash least, both starting on a downbeat where their bars are
     known, C's tempo matched to A's where it is close enough. vocals_a and
@@ -518,7 +518,7 @@ def plan_mix(map_a: dict, map_c: dict, grid: str = "beats", max_speedup: float =
     # before the first syllable and bring the music back before the splice.
     bar = BEATS_PER_BAR * beat
     release = max(bar, 1.75)
-    for n_beats in (OVERLAP_BEATS if dj_seconds is None else range(8, 33, BEATS_PER_BAR)):
+    for n_beats in ([n for n in OVERLAP_BEATS if n >= min_beats] if dj_seconds is None else range(8, 33, BEATS_PER_BAR)):
         length = n_beats * beat
         if dj_seconds is not None:
             at = length - release - dj_seconds

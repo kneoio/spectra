@@ -104,6 +104,11 @@ class SpeechTest(unittest.TestCase):
             for name in ("bass", "drums"):
                 curves = result["stem_automation"]
                 gain = sum(render._stem_gain(curves[k][name], 8000, 1000) for k in ("a", "c"))
+                if not loop:  # a stem blend stops for a beat before C drops in
+                    drop = round(result["stem_drop_sec"] * 1000)
+                    gap = gain[drop - 400:drop]
+                    self.assertLess(gap.max(), .01)
+                    gain = np.delete(gain, np.r_[0:20, drop - 520:drop + 20])  # the cuts and the stop
                 self.assertGreater(gain.min(), .93)
                 self.assertAlmostEqual(gain[6000 if loop else 2000], 1, delta=.2)
 

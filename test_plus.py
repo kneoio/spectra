@@ -76,10 +76,27 @@ class RenderTest(unittest.TestCase):
         np.testing.assert_allclose(c_out[13 * SR:], c[13 * SR:])
         self.assertLess(rms(a_out[14 * SR:]), rms(a[14 * SR:]) * 0.5)
 
+    def test_a_ring_out_gets_bigger_and_drops_c_in(self):
+        effect = {"cut_sec": 4.0, "kind": "reverb", "decay_sec": 10.0, "level": 1.0, "open_sec": 6.0}
+        base = plan("big_reverb_out", swap_beat=0, effect=effect)
+        chosen = plus.choose(base, C)["a"]["effect"]
+        self.assertGreater(chosen["level"], 1.0)
+        self.assertGreater(chosen["decay_sec"], 10.0)
+        self.assertNotIn("open_sec", chosen)
+        self.assertEqual(base["a"]["effect"], effect)
+
+    def test_a_plain_blend_filters_a_only_once_cs_bass_is_in(self):
+        a, c = probe(18, 300), probe(20, 60)
+        a_out, c_out = plus.apply(a, c, SR, plus.shape(plan()))
+        np.testing.assert_allclose(a_out[:14 * SR], a[:14 * SR])
+        self.assertLess(rms(a_out[17 * SR:]), rms(a[17 * SR:]) * 0.7)
+        np.testing.assert_allclose(c_out, c)
+        self.assertNotIn("plus", plus.shape(plan("filter_sweep")))
+
     def test_every_layer_renders_and_keeps_lengths(self):
         for base, layers in plus.LAYERS.items():
             effect = {"cut_sec": 12.0, "rise_sec": 4.0, "brake_sec": 1.0, "pattern": [[1, 2]], "beat_sec": 0.5,
-                      "level": 0.4}
+                      "level": 0.4, "kind": "reverb", "decay_sec": 10.0}
             a, c = probe(18, 300), probe(20, 500)
             a_out, c_out = plus.apply(a, c, SR, plus.choose(plan(base, effect=effect), C))
             self.assertEqual((len(a_out), len(c_out)), (len(a), len(c)), base)
