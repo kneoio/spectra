@@ -8,7 +8,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 import essentia
 import essentia.standard as es
 import numpy as np
-from scipy import signal
+from scipy import ndimage, signal
 
 essentia.log.infoActive = False
 essentia.log.warningActive = False
@@ -199,20 +199,44 @@ CHROMA_HZ = (100.0, 5000.0)
 # Bars are found from how much the chords of the beats before and after differ.
 DOWNBEAT_WINDOW_BEATS = 4
 BEATS_PER_BAR = 4
-# The beat tracker's beats may sit well off the kicks, and its tempo be a little
-# wrong, so the grid is fitted to the low-end attacks: the tempo within this
-# share of the tracker's, searched in these steps. A tempo this close to a whole
-# number is that number, if the whole one fits nearly (GRID_WHOLE_FOCUS) as well. The grid is trusted only where this share of the attacks
-# agrees on it, and each part of the segment puts it within GRID_DRIFT_SEC.
-GRID_TEMPO_RANGE = 0.03
+# The beat tracker says how fast a song goes and whether its beat is even: at
+# least GRID_EVEN_SHARE of the gaps between its beats must be within
+# GRID_EVEN_SEC of the usual one. Its beats may still sit well off the hits and
+# be a little fast or slow, so the grid is then fitted to the attacks: the tempo
+# within GRID_TEMPO_RANGE of the tracker's at which they pile up most at one
+# place in the beat (a whole number where that does nearly as well). The beat is
+# where the low end rises most, if it piles up GRID_KICK_PILE times more there
+# than on average (kicks), else where the attacks do. The grid is trusted only
+# where the attacks pile up GRID_PILE times more at one place than on average,
+# and the chosen place has GRID_PLACE_SHARE of that, in each half by itself too,
+# and GRID_LOW_SHARE of the low end's own highest rise. The low end's loudest
+# swells must be there too, and louder than half a beat away (GRID_OVER_OFF_BEAT). A tempo more than
+# GRID_BPM_APART from the line's means the tracker lost its way.
+GRID_MIN_BEATS = 16
+GRID_EVEN_SEC = 0.03
+GRID_EVEN_SHARE = 0.7
+GRID_TEMPO_RANGE = 0.012
 GRID_TEMPO_STEP = 0.01
 GRID_WHOLE_BPM = 0.15
-GRID_WHOLE_FOCUS = 0.95
-GRID_MIN_FOCUS = 0.5
-GRID_DRIFT_SEC = 0.025
-GRID_PARTS = 3
-# Attacks this close together are one hit, when looking for the kick's place in the beat.
+GRID_WHOLE_FIT = 0.95
+GRID_PILE = 4.0
+GRID_KICK_PILE = 2.0
+GRID_PLACE_SHARE = 0.35
+GRID_LOW_SHARE = 0.6
+GRID_LOUD_SEC = 0.09
+GRID_LOUD_SHARE = 0.6
+GRID_OVER_OFF_BEAT = 1.15
+GRID_BPM_APART = 0.03
+ONSET_FRAME = 1024
+ONSET_USUAL_SEC = 0.2
+# An attack shows this long after the middle of the frame that first rises most.
+ONSET_LATE_SEC = 0.008
+# Attacks this close together are one hit.
 GRID_PEAK_SEC = 0.012
+# Of the places in the beat, one this near the tracker's is taken over a stronger
+# one elsewhere (an off-beat) if it has this share of the stronger one's hits.
+GRID_NEAR_SEC = 0.06
+GRID_NEAR_SHARE = 0.7
 SNARE_PARITY_RATIO = 1.5
 
 # (low_hz, high_hz) per band, covering 0..sr/2.
@@ -259,54 +283,124 @@ def _low_onsets(seg: np.ndarray, sr: int) -> np.ndarray:
     return np.asarray(onsets) * hop / sr
 
 
-def _peak_phase(t: np.ndarray, weight: np.ndarray, period: float) -> float:
-    """Where in the beat the attacks pile up most: the kick's own time, which the
-    mean over every attack would pull towards the bass and the other hits."""
+def _even_line(beats: np.ndarray) -> tuple[float, float, float]:
+    """(period, phase, share of the gaps between the tracker's beats within
+    GRID_EVEN_SEC of the usual one) of the evenly spaced beats nearest them."""
+    gaps = np.diff(beats)
+    usual = float(np.median(gaps))
+    even = float((np.abs(gaps - usual) <= GRID_EVEN_SEC).mean())
+    number = np.concatenate([[0], np.cumsum(np.maximum(np.round(gaps / usual), 1))])
+    period, start = np.polyfit(number, beats, 1)
+    return float(period), float(start % period), even
+
+
+def _onsets(seg: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    """(times, weight) of the attacks over the whole spectrum: how much each
+    frequency's level rises from one ATTACK_HOP_SEC to the next, above what is
+    usual around it, squared: the hits, not the rumble."""
+    hop = int(ATTACK_HOP_SEC * sr)
+    if len(seg) < ONSET_FRAME + hop:
+        return np.zeros(0), np.zeros(0)
+    frames = np.lib.stride_tricks.sliding_window_view(seg.astype(np.float32), ONSET_FRAME)[::hop]
+    window = np.hanning(ONSET_FRAME).astype(np.float32)
+    rise, before = np.zeros(len(frames)), None
+    for i in range(0, len(frames), 2048):  # in pieces: all at once takes too much memory
+        level = np.log1p(100 * np.abs(np.fft.rfft(frames[i:i + 2048] * window, axis=1)).astype(np.float32))
+        steps = np.diff(level, axis=0, prepend=level[:1] if before is None else before)
+        rise[i:i + len(level)] = np.maximum(0, steps).sum(axis=1)
+        before = level[-1:]
+    usual = ndimage.median_filter(rise, int(ONSET_USUAL_SEC / ATTACK_HOP_SEC))
+    times = np.arange(len(frames)) * hop / sr + ONSET_FRAME / sr / 2 + ONSET_LATE_SEC
+    return times, np.maximum(rise - usual, 0) ** 2
+
+
+def _pile(t: np.ndarray, weight: np.ndarray, period: float) -> np.ndarray:
+    """How much attack falls at each ATTACK_HOP_SEC of the beat, lightly smoothed."""
     bins = int(period / ATTACK_HOP_SEC)
     fold = np.bincount(((t / period) % 1 * bins).astype(int) % bins, weights=weight, minlength=bins)
     near = int(GRID_PEAK_SEC / ATTACK_HOP_SEC)
-    around = np.arange(-near, near + 1)
-    smooth = sum(np.roll(fold, k) * (near + 1 - abs(k)) for k in around)
-    at = int(smooth.argmax())
-    part = fold[(at + around) % bins]
-    return ((at + 0.5 + float(part @ around / part.sum())) * period / bins) % period
+    tri = near + 1 - np.abs(np.arange(-near, near + 1))
+    return np.convolve(np.concatenate([fold[-near:], fold, fold[:near]]), tri / tri.sum(), "valid")
 
 
 def fit_grid(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
-    """(bpm, beats, focus, trusted): an even beat grid on the hits of the low end,
-    near the tracker's tempo. Where no grid can be trusted, the tracker's own."""
-    hop = int(ATTACK_HOP_SEC * sr)
-    low = _band_level(seg.astype(np.float64), sr, LOW_ATTACK_BAND_HZ, hop)
-    if bpm <= 0 or len(low) < 2 or low.max() <= 0:
-        return bpm, beats, 0.0, False
-    rise = np.maximum(0, np.diff(np.log(low + 1e-3 * low.max() + 1e-12), prepend=0))
-    rise[0] = 0
-    at = np.flatnonzero(rise > 0)
-    t, weight = at * hop / sr, rise[at] ** 2  # squared: the kicks, not the rumble
+    """(bpm, beats, pile, trusted): an even beat grid on the hits, near the
+    tracker's tempo (see GRID_MIN_BEATS). Where no grid can be trusted, the
+    tracker's own."""
+    unsure = bpm, beats, 0.0, False
+    if bpm <= 0 or len(beats) < GRID_MIN_BEATS:
+        return unsure
+    period, place, even = _even_line(beats)
+    if even < GRID_EVEN_SHARE or abs(60 / period - bpm) > GRID_BPM_APART * bpm:
+        return unsure
+    t, weight = _onsets(seg, sr)
     if not weight.sum():
-        return bpm, beats, 0.0, False
+        return unsure
+    # The low end alone, for the kicks: where it rises, at the same times.
+    hop = int(ATTACK_HOP_SEC * sr)
+    level = _band_level(seg.astype(np.float64), sr, LOW_ATTACK_BAND_HZ, hop)
+    low = None
+    if level.max() > 0:
+        low = np.maximum(0, np.diff(np.log(level + 1e-2 * level.max()), prepend=0)) ** 2
+        low[0] = 0
+        low_t = np.arange(len(low)) * hop / sr
 
-    def fit(tempo: float, part: np.ndarray) -> complex:
-        return complex(np.sum(weight[part] * np.exp(2j * np.pi * t[part] * tempo / 60)) / max(weight[part].sum(), 1e-12))
+    def best(tempo: float) -> float:
+        fold = _pile(t, weight, 60 / tempo)
+        return float(fold.max() / fold.mean())
 
-    every = np.ones(len(t), bool)
-    tempos = np.arange(bpm * (1 - GRID_TEMPO_RANGE), bpm * (1 + GRID_TEMPO_RANGE), GRID_TEMPO_STEP)
-    tempo = float(max(tempos, key=lambda x: abs(fit(x, every))))
-    if (abs(tempo - round(tempo)) < GRID_WHOLE_BPM
-            and abs(fit(round(tempo), every)) >= GRID_WHOLE_FOCUS * abs(fit(tempo, every))):
+    line = 60 / period
+    tempos = np.arange(line * (1 - GRID_TEMPO_RANGE), line * (1 + GRID_TEMPO_RANGE), GRID_TEMPO_STEP)
+    tempo = float(max(tempos, key=best))
+    if abs(tempo - round(tempo)) < GRID_WHOLE_BPM and best(round(tempo)) >= GRID_WHOLE_FIT * best(tempo):
         tempo = float(round(tempo))
-    whole = fit(tempo, every)
     period = 60 / tempo
-    phase = _peak_phase(t, weight, period)
-    drift = []
-    for k in range(GRID_PARTS):
-        part = (t >= k * t[-1] / GRID_PARTS) & (t <= (k + 1) * t[-1] / GRID_PARTS)
-        if weight[part].sum() > 0.05 * weight.sum():  # a part without drums says nothing
-            drift.append(abs(np.angle(fit(tempo, part) * np.conj(whole))) / (2 * np.pi) * period)
-    trusted = bool(abs(whole) >= GRID_MIN_FOCUS and drift and max(drift) <= GRID_DRIFT_SEC)
-    if not trusted:
-        return bpm, beats, float(abs(whole)), False
-    return tempo, np.arange(phase, len(seg) / sr, period), float(abs(whole)), True
+    fold = _pile(t, weight, period)
+    bins = len(fold)
+    pile = float(fold.max() / fold.mean())
+    reach = int(GRID_NEAR_SEC / ATTACK_HOP_SEC)
+    kicks = None if low is None else _pile(low_t, low, period)
+    if kicks is not None and kicks.max() >= GRID_KICK_PILE * kicks.mean():
+        # The low end marks the beat: the hits nearest where it rises most.
+        at_kick = int(round(int(kicks.argmax()) / len(kicks) * bins))
+        near = (at_kick + np.arange(-reach, reach + 1)) % bins
+        peak = int(near[fold[near].argmax()])
+    else:
+        peak = int(fold.argmax())
+        # The tracker's place in the beat at the middle of the segment, where its tempo's error is least.
+        middle = len(seg) / sr / 2
+        line_period = 60 / line
+        tracker = place + np.round((middle - place) / line_period) * line_period
+        near = (int(round((tracker % period) / period * bins)) + np.arange(-reach, reach + 1)) % bins
+        if fold[near].max() >= GRID_NEAR_SHARE * fold[peak]:
+            peak = int(near[fold[near].argmax()])
+    # Trusted only if there are hits to speak of there, in each half of the segment by itself too.
+    half = int(GRID_PEAK_SEC * 2 / ATTACK_HOP_SEC)
+    around = (peak + np.arange(-half, half + 1)) % bins
+    again = fold[peak] >= GRID_PLACE_SHARE * fold.max()
+    for part in (t < len(seg) / sr / 2, t >= len(seg) / sr / 2):
+        own = _pile(t[part], weight[part], period)
+        again = again and weight[part].sum() > 0.2 * weight.sum() and own[around].max() >= GRID_PLACE_SHARE * own.max()
+    if kicks is not None:
+        # The low end must not say the beat is somewhere else.
+        there = (int(round(peak / bins * len(kicks))) + np.arange(-reach, reach + 1)) % len(kicks)
+        again = again and kicks[there].max() >= GRID_LOW_SHARE * kicks.max()
+    if kicks is not None:
+        # Nor may its loudness: the biggest swells of the low end are heard as the
+        # beat, so where they are half a beat away, the place is not certain.
+        loud = _pile(low_t, np.maximum(0, np.diff(level, prepend=level[0])) ** 2, period)
+        wide = int(GRID_LOUD_SEC / ATTACK_HOP_SEC)
+        there = (int(round(peak / bins * len(loud))) + np.arange(-wide, wide + 1)) % len(loud)
+        off_beat = (there + len(loud) // 2) % len(loud)
+        again = again and loud[there].max() >= max(GRID_LOUD_SHARE * loud.max(), GRID_OVER_OFF_BEAT * loud[off_beat].max())
+    if not (pile >= GRID_PILE and again):
+        return bpm, beats, pile, False
+    near = int(GRID_PEAK_SEC / ATTACK_HOP_SEC)
+    hits = (peak + np.arange(-near, near + 1)) % bins
+    folded = np.bincount(((t / period) % 1 * bins).astype(int) % bins, weights=weight, minlength=bins)[hits]
+    phase = ((peak + 0.5 + float(folded @ np.arange(-near, near + 1) / max(folded.sum(), 1e-12)))
+             * period / bins) % period
+    return tempo, np.arange(phase, len(seg) / sr, period), pile, True
 
 
 def spectral_map(path: str, segment: str, seconds: float) -> dict:
