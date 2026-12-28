@@ -22,6 +22,7 @@ songs clash or both would sing at once."""
 
 import zlib
 from collections.abc import Callable
+from functools import partial
 
 import numpy as np
 
@@ -391,77 +392,78 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
                        or _variation(a, c, "mashup").random() < MASHUP_CHANCE))
         if mashup or allows_either(allowed, Strategy.STEM_BLEND):
             return _stem_drop_plan(plan, beats, beat, first_drums, clash, note, mashup)
-    extra = loop["repeats"] * (loop["to_sec"] - loop["from_sec"]) if loop else 0.0
+    if not loop or not allows_either(allowed, Strategy.EXTENDED_STEM_BLEND):
+        return None
+    extra = loop["repeats"] * (loop["to_sec"] - loop["from_sec"])
     t = lambda j: j * beat  # noqa: E731
-    at_swap = t(swap) + extra  # the swap, after A's bars played again
+    at_swap = t(swap) + extra  # C drops in, after A's bars played again
     total = length + extra
-    fade = beat / 8
+    gap = at_swap - STEM_GAP_BEATS * beat
 
     def curve(points: list[tuple[float, float]]) -> list[dict]:
         out = [{"t": round(min(max(p, 0.0), total), 3), "db": round(max(db, MUTE_DB), 1)} for p, db in points]
         return [p for i, p in enumerate(out) if i == 0 or p["t"] > out[i - 1]["t"]]
 
-    def fade_in(t0: float, t1: float, top: float = 0.0) -> list[tuple[float, float]]:
-        return [(t0 + (t1 - t0) * f, top + 20 * np.log10(max(np.sin(f * np.pi / 2), 1e-6)))
+    def fade(t0: float, t1: float, top: float, rising: bool) -> list[tuple[float, float]]:
+        shape = np.sin if rising else np.cos
+        return [(t0 + (t1 - t0) * f, top + 20 * np.log10(max(shape(f * np.pi / 2), 1e-6)))
                 for f in np.linspace(0, 1, 9)]
 
-    def fade_out(t0: float, t1: float) -> list[tuple[float, float]]:
-        return [(t0 + (t1 - t0) * f, 20 * np.log10(max(np.cos(f * np.pi / 2), 1e-6))) for f in np.linspace(0, 1, 9)]
-
-    end = [(total, MUTE_DB)]
-    handoff = list(swap_points(at_swap, fade))
-    out_at_swap = [(0, 0)] + [(s, a_db) for s, a_db, _ in handoff] + end
-    in_at_swap = [(0, MUTE_DB)] + [(s, c_db) for s, _, c_db in handoff] + [(total, 0)]
-    if loop:
-        # C's drums join under A's while A's bars come round again.
-        c_drums = ([(0, MUTE_DB), (t(swap), MUTE_DB)] + fade_in(t(swap), t(swap) + BEATS_PER_BAR * beat,
-                                                                 EXTEND_C_DRUMS_DB)
-                   + [(s, gain) for s, _, gain in swap_points(at_swap, fade, EXTEND_C_DRUMS_DB)] + [(total, 0)])
-    else:
-        c_drums = in_at_swap
+    held = _switched(total, True, (gap, False))
+    drop = _switched(total, False, (at_swap, True))
     stem_automation = {
-        "a": {
-            "drums": curve(out_at_swap),
-            "bass": curve(out_at_swap),
-            "other": curve([(0, 0)] + fade_out(at_swap, total)),
-            "vocals": curve([(0, 0)] + fade_out(t(voice_out - VOICE_FADE_BEATS), t(voice_out)) + end),
-        },
+        "a": {"drums": held, "bass": held, "other": held,
+              "vocals": curve([(0, 0)] + fade(t(voice_out - VOICE_FADE_BEATS), t(voice_out), 0.0, False)
+                              + [(total, MUTE_DB)])},
         "c": {
-            "drums": curve(c_drums),
-            "bass": curve(in_at_swap),
-            "other": curve(([(0, MUTE_DB), (at_swap - BEATS_PER_BAR * beat, MUTE_DB)]
-                            + fade_in(at_swap - BEATS_PER_BAR * beat, at_swap)) if loop and keys_clash(a, c)
-                           else fade_in(0, t(swap)) + [(total, 0)]),
-            "vocals": curve([(0, MUTE_DB), (t(voice_out), MUTE_DB)]
-                            + fade_in(t(voice_out), t(voice_out + VOICE_FADE_BEATS)) + [(total, 0)]),
+            # C's drums build up under A's bars coming round again.
+            "drums": curve([(0, MUTE_DB), (t(swap), MUTE_DB)]
+                           + fade(t(swap), t(swap) + BEATS_PER_BAR * beat, EXTEND_C_DRUMS_DB, True)
+                           + [(gap, EXTEND_C_DRUMS_DB), (gap + STEM_CUT_SEC, MUTE_DB), (at_swap, MUTE_DB),
+                              (at_swap + STEM_CUT_SEC, 0), (total, 0)]),
+            "bass": drop, "other": drop, "vocals": drop,
         },
     }
     voices = ("A's voice ends before C's starts" if first_voice is not None and on_a["vocals"].any()
               else "the voices never meet")
-    if loop:
-        bars = int(round((loop["to_sec"] - loop["from_sec"]) / beat)) // BEATS_PER_BAR
-        times = {1: "once", 2: "twice"}.get(loop["repeats"], f"{loop['repeats']} times")
-        what, verb = ("last bar", "plays") if bars == 1 else (f"last {bars} bars", "play")
-        note(f"A near perfect match: A's {what} before the swap {verb} again {times} while C's drums join, "
-             f"then drums and bass swap; {voices}")
-        extra_beats = int(round(extra / beat))
-        stretch = total / length
-        for band in plan["automation"].values():
-            for p in band:
-                p["t"] = round(p["t"] * stretch, 3)
-        plan["a"]["stop_sec"] = round(plan["a"]["stop_sec"] + extra, 3)
-        plan["a"]["loop"] = loop
-        plan["overlap_beats"] = beats + extra_beats
-        plan["overlap_sec"] = round(total, 3)
-        plan["tempo"] = tempo_curve(c, c_in, rate, total)
-        strategy = Strategy.EXTENDED_STEM_BLEND
-    else:
-        note(f"Both songs have stems: drums and bass swap on beat {swap + 1} of {beats}, {voices}")
-        strategy = Strategy.STEM_BLEND
-    if not allows_either(allowed, strategy):
-        return None
-    plan |= {"strategy": strategy.value, "strategy_name": strategy.label, "stem_automation": stem_automation}
+    bars = int(round((loop["to_sec"] - loop["from_sec"]) / beat)) // BEATS_PER_BAR
+    times = {1: "once", 2: "twice"}.get(loop["repeats"], f"{loop['repeats']} times")
+    what, verb = ("last bar", "plays") if bars == 1 else (f"last {bars} bars", "play")
+    note(f"A near perfect match: A's {what} before the swap {verb} again {times} while C's drums join, "
+         f"then everything stops and C drops in; {voices}")
+    extra_beats = int(round(extra / beat))
+    stretch = total / length
+    for band in plan["automation"].values():
+        for p in band:
+            p["t"] = round(p["t"] * stretch, 3)
+    plan["a"]["stop_sec"] = round(plan["a"]["stop_sec"] + extra, 3)
+    plan["a"]["loop"] = loop
+    plan["overlap_beats"] = beats + extra_beats
+    plan["overlap_sec"] = round(total, 3)
+    plan["tempo"] = tempo_curve(c, c_in, rate, total)
+    plan |= {"strategy": Strategy.EXTENDED_STEM_BLEND.value,
+             "strategy_name": Strategy.EXTENDED_STEM_BLEND.label, "stem_automation": stem_automation,
+             "stem_drop_sec": round(at_swap, 3),
+             "stem_throw": _throw_entry(gap, beat, ["vocals"] if keys_clash(a, c) else ["vocals", "other"])}
     return plan
+
+
+def _switched(total: float, start_on: bool, *switches: tuple[float, bool]) -> list[dict]:
+    """The gain of a stem switched on or off at these times, with no fade to speak of."""
+    level = 0.0 if start_on else MUTE_DB
+    points = [(0.0, level)]
+    for at, on in switches:
+        points.append((at, level))
+        level = 0.0 if on else MUTE_DB
+        points.append((at + STEM_CUT_SEC, level))
+    points.append((total, level))
+    out = [{"t": round(min(max(p, 0.0), total), 3), "db": db} for p, db in points]
+    return [p for i, p in enumerate(out) if i == 0 or p["t"] > out[i - 1]["t"]]
+
+
+def _throw_entry(gap: float, beat: float, stems: list[str]) -> dict:
+    return {"from_sec": round(max(gap - STEM_THROW_BEATS * beat, 0.0), 3), "to_sec": round(gap, 3), "stems": stems,
+            "level": STEM_THROW_LEVEL, "decay_sec": STEM_THROW_DECAY_SEC}
 
 
 def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash: bool,
@@ -483,18 +485,7 @@ def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash
     # In a short blend there is no bar for C's bass before the drop: A's holds until the stop.
     early_bass = bass < drop
 
-    def curve(start_on: bool, *switches: tuple[float, bool]) -> list[dict]:
-        """A stem switched on or off at these times, with no fade to speak of."""
-        level = 0.0 if start_on else MUTE_DB
-        points = [(0.0, level)]
-        for at, on in switches:
-            points.append((at, level))
-            level = 0.0 if on else MUTE_DB
-            points.append((at + STEM_CUT_SEC, level))
-        points.append((total, level))
-        out = [{"t": round(min(max(p, 0.0), total), 3), "db": db} for p, db in points]
-        return [p for i, p in enumerate(out) if i == 0 or p["t"] > out[i - 1]["t"]]
-
+    curve = partial(_switched, total)
     stem_automation = {
         "a": {
             "drums": curve(True, (t_drums, False)),
@@ -519,10 +510,9 @@ def _stem_drop_plan(plan: dict, beats: int, beat: float, first_drums: int, clash
          f"and C drops in whole on beat {drop + 1}")
     plan |= {"strategy": strategy.value, "strategy_name": strategy.label,
              "stem_automation": stem_automation, "stem_drop_sec": round(t_drop, 3),
-             "stem_throw": {"from_sec": round(max(gap - STEM_THROW_BEATS * beat, 0.0), 3), "to_sec": round(gap, 3),
-                            # No echo of melodies that had already gone.
-                            "stems": ["vocals"] if mashup or (clash and early_bass) else ["vocals", "other"],
-                            "level": STEM_THROW_LEVEL, "decay_sec": STEM_THROW_DECAY_SEC}}
+             # No echo of melodies that had already gone.
+             "stem_throw": _throw_entry(gap, beat, ["vocals"] if mashup or (clash and early_bass)
+                                        else ["vocals", "other"])}
     return plan
 
 

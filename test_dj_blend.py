@@ -105,13 +105,14 @@ class SpeechTest(unittest.TestCase):
             for name in ("bass", "drums"):
                 curves = result["stem_automation"]
                 gain = sum(render._stem_gain(curves[k][name], 8000, 1000) for k in ("a", "c"))
-                if not loop:  # a stem blend stops for a beat before C drops in
-                    drop = round(result["stem_drop_sec"] * 1000)
-                    gap = gain[drop - 400:drop]
-                    self.assertLess(gap.max(), .01)
-                    gain = np.delete(gain, np.r_[0:20, drop - 520:drop + 20])  # the cuts and the stop
+                if loop:  # C's drums join A's on top
+                    gain = np.minimum(gain, 1)
+                # Both kinds stop for a beat before C drops in.
+                drop = round(result["stem_drop_sec"] * 1000)
+                self.assertLess(gain[drop - 400:drop].max(), .01)
+                gain = np.delete(gain, np.r_[0:20, drop - 520:drop + 20])
                 self.assertGreater(gain.min(), .93)
-                self.assertAlmostEqual(gain[6000 if loop else 2000], 1, delta=.2)
+                self.assertAlmostEqual(gain[1000], 1, delta=.2)
 
     def test_mashup_is_as_voice_alone_over_c_until_the_drop(self):
         plan = mixer.plan_mix(edge(), edge())

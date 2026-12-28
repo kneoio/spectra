@@ -93,6 +93,17 @@ class RenderTest(unittest.TestCase):
         np.testing.assert_allclose(c_out, c)
         self.assertNotIn("plus", plus.shape(plan("filter_sweep")))
 
+    def test_a_blend_with_its_own_drop_gets_a_chopped_last_bar(self):
+        own = plan(swap_beat=16) | {"stem_drop_sec": 12.0, "stem_throw": {"level": 0.5}}
+        chosen = plus.choose(own, C)
+        self.assertEqual(chosen["plus"]["layers"], ["break"])
+        a, c = probe(18, 300), probe(20, 500)
+        a_out, c_out = plus.apply(a, c, SR, chosen)
+        drop = 14 * SR  # 12 s after the mix starts at 2 s
+        self.assertEqual(np.abs(a_out[drop - SR // 4:drop]).max(), 0.0)  # the stop
+        self.assertLess(np.abs(c_out[10 * SR + SR // 2:12 * SR - SR // 100]).max(), 1e-9)
+        np.testing.assert_allclose(c_out[12 * SR:], c[12 * SR:])
+
     def test_every_layer_renders_and_keeps_lengths(self):
         for base, layers in plus.LAYERS.items():
             effect = {"cut_sec": 12.0, "rise_sec": 4.0, "brake_sec": 1.0, "pattern": [[1, 2]], "beat_sec": 0.5,

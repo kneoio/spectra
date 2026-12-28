@@ -9,7 +9,7 @@ before the clip goes back to C's own file, so the clip still joins both songs.""
 
 import numpy as np
 
-from effects import beat_roll, riser, sweep
+from effects import beat_roll, chop, riser, sweep
 from mixer import BEATS_PER_BAR, Strategy, Track, allows, plus_name
 
 # The drop is on C's first bar line once the plan has let C's bass in this far.
@@ -33,6 +33,13 @@ BASE_RESONANCE = 3.0
 # A plus ring-out is this much louder, and its reverb or echoes last longer.
 BIGGER_LEVEL = 1.4
 BIGGER_DECAY = 1.3
+# Break: the last bar before C drops in, both songs together, chopped ever faster
+# and two octaves up; the beat left over is silent.
+BREAK = [[0.5, 2], [0.25, 4], [0.125, 8]]
+BREAK_BEATS = 4
+BREAK_RISER_LEVEL = 1.2
+# The plus chop drop: more, shorter and higher pieces, and a longer stop.
+CHOP_PLUS = [[1, 1], [0.5, 4], [0.25, 4], [0.125, 8], [0.0625, 16]]
 ROLL = [[1, 1], [0.5, 2], [0.25, 4], [0.125, 8]]  # one bar
 # Stutter: over the last bar, eighths for two beats, then sixteenths.
 STUTTER = ((2, 0.5), (2, 0.25))
@@ -108,9 +115,9 @@ def choose(plan: dict, c_track: Track) -> dict:
         beat = 60 / (a["bpm"] * a["ramp"]["rate"])
     else:
         beat = length / max(plan["overlap_beats"], 1)
-    # A stem blend that already drops C in only gets the noise up to it and a bigger echo.
+    # A stem blend that already drops C in gets a chopped-up last bar and a bigger echo.
     own_drop = plan.get("stem_drop_sec")
-    layers = ["riser"] if own_drop is not None else list(LAYERS[base])
+    layers = ["break"] if own_drop is not None else list(LAYERS[base])
     if own_drop is not None:
         throw = plan["stem_throw"]
         plan = plan | {"stem_throw": throw | {"level": round(throw["level"] * BIGGER_LEVEL, 3)}}
@@ -130,7 +137,7 @@ def choose(plan: dict, c_track: Track) -> dict:
         if ring["kind"] == "reverb":
             ring["decay_sec"] = round(ring["decay_sec"] * BIGGER_DECAY, 2)
         elif ring["kind"] == "chop":
-            ring["octaves"] = 2  # the pieces climb twice as high
+            ring |= {"octaves": 2, "pattern": CHOP_PLUS}
         else:
             ring["feedback"] = round(min(ring["feedback"] + 0.03, 0.95), 3)
         if drop is not None:
@@ -174,6 +181,8 @@ def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray
     if "swap_sweep" in layers and stop > drop:
         position = np.linspace(0, 1, stop - drop) * BASE_SWEEP_TO
         a[drop:] = sweep(a[drop:], sr, position, "high", BASE_RESONANCE)
+    if "break" in layers:
+        c = _break(a, c, sr, plan, start, drop, beat)
     if "sweep" in layers and drop > start:
         # Rising to the drop, then held there while A fades on its own curves.
         position = np.full(stop - start, SWEEP_TO)
@@ -210,6 +219,20 @@ def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray
             c = c.copy()
             _cut(c, sr, at - n, at)
     return a, c
+
+
+def _break(a: np.ndarray, c: np.ndarray, sr: int, plan: dict, start: int, drop: int, beat: float) -> np.ndarray:
+    """Put A and C's last bar before the drop, chopped up, into a; returns C without it."""
+    n = min(int(round(BREAK_BEATS * beat * sr)), drop - start)
+    at = drop - n - start - int(round(plan["c"].get("delay_sec", 0.0) * sr))  # in C's output
+    both = a[drop - n:drop].copy()
+    lo, hi = max(at, 0), min(at + n, len(c))
+    both[lo - at:hi - at] += c[lo:hi]
+    a[drop - n:drop] = chop(both, sr, 0, {"run_sec": n / sr, "beat_sec": n / sr / BREAK_BEATS, "pattern": BREAK,
+                                          "octaves": 2, "level": BREAK_RISER_LEVEL})[:n]
+    c = c.copy()
+    _cut(c, sr, lo, hi)
+    return c
 
 
 def _cut(x: np.ndarray, sr: int, start: int, end: int) -> None:
