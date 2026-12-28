@@ -43,10 +43,30 @@ SWAP_HALF_BEATS = 4
 QUICK_SWAP_HALF_BEATS = 1
 MAX_GAIN_DB = 6.0
 MUTE_DB = -60.0
+# Songs are mixed to the beat only where their hits come within this of each
+# other; a shift that matches them hardly better than none does not count.
+MAX_BEAT_LAG_SEC = 0.025
+LAG_AS_GOOD = 0.95
 CUT_WEIGHT = 0.3
 ALTERNATIVES = 3
 FLUX_LAG_FRAMES = 2
 FLUX_FLOOR_DB = 75.0  # deep, so drums that fade out still count as drums
+
+
+def beat_lag(a: "Track", c: "Track") -> float:
+    """Seconds by which C's hits would come after A's with their grids on top of
+    each other: the shift of C's beat profile that matches A's best. 0 where the
+    profiles are not known."""
+    if a.profile is None or c.profile is None or a.bpm <= 0:
+        return 0.0
+    x, y = a.profile - a.profile.mean(), c.profile - c.profile.mean()
+    n = len(x)
+    match = [float(x @ np.roll(y, -k)) for k in range(n)]
+    k = int(np.argmax(match))
+    # No better than not shifting at all, to speak of: not shifted.
+    if match[0] >= LAG_AS_GOOD * match[k]:
+        return 0.0
+    return ((k + n // 2) % n - n // 2) / n * 60 / a.bpm
 
 
 class Strategy(StrEnum):
@@ -158,6 +178,8 @@ class Track:
         # Whether the beats sit on the song's hits (analysis.fit_grid). Without
         # that, nothing is mixed to the beat.
         self.trusted = bool(m.get("grid_trusted", True))
+        profile = m.get("beat_profile")
+        self.profile = None if profile is None else np.asarray(profile, dtype=float)
         self.duration = float(m.get("file_duration_sec", self.times[-1]))
         self.key = m["key"]
         self.scale = m["scale"]

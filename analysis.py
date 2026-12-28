@@ -238,6 +238,7 @@ GRID_PEAK_SEC = 0.012
 GRID_NEAR_SEC = 0.06
 GRID_NEAR_SHARE = 0.7
 SNARE_PARITY_RATIO = 1.5
+PROFILE_BINS = 96
 
 # (low_hz, high_hz) per band, covering 0..sr/2.
 BAND_RANGES = {
@@ -403,6 +404,17 @@ def fit_grid(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> tuple[f
     return tempo, np.arange(phase, len(seg) / sr, period), pile, True
 
 
+def beat_profile(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> list[float]:
+    """How the attacks of the segment spread over a beat of its grid, from the
+    beat on (PROFILE_BINS values): two songs' are compared before they are mixed
+    to the beat (mixer.beat_lag)."""
+    t, weight = _onsets(seg, sr)
+    bins = ((t - beats[0]) * bpm / 60 % 1 * PROFILE_BINS).astype(int) % PROFILE_BINS
+    profile = np.bincount(bins, weights=weight, minlength=PROFILE_BINS)
+    profile = sum(np.roll(profile, k) * (3 - abs(k)) for k in range(-2, 3))
+    return [round(float(v), 4) for v in profile / max(profile.max(), 1e-12)]
+
+
 def spectral_map(path: str, segment: str, seconds: float) -> dict:
     """Band-energy + rhythm time series for the given edge (head/tail) of a
     track, in the schema mixer.Track expects: per-frame band levels_db and
@@ -474,6 +486,7 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
         "key_strength": round(float(key_strength), 3),
         "grid_focus": round(grid_focus, 3),
         "grid_trusted": grid_trusted,
+        "beat_profile": beat_profile(seg, sr, bpm, beats) if grid_trusted else None,
         "downbeat_sec": None if downbeat is None else round(downbeat, 4),
         "downbeat_confidence": round(downbeat_sure, 3),
     }

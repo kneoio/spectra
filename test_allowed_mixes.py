@@ -64,6 +64,17 @@ class UncertainBeatTest(unittest.TestCase):
                 self.assertFalse(plan["tempo_matched"])
                 self.assertEqual(plan["c"]["playback_rate"], 1.0)
 
+    @patch.object(strategies, "_groove_plan", lambda *_: None)
+    @patch.object(strategies, "_snare_plan", lambda *_: None)
+    def test_songs_whose_hits_would_not_land_together_are_not_mixed_to_the_beat(self):
+        kick = [1.0 if i < 4 else 0.0 for i in range(96)]
+        off = kick[-48:] + kick[:-48]  # half a beat later
+        a = edge() | {"beat_profile": kick}
+        self.assertEqual(mixer.beat_lag(mixer.Track(a), mixer.Track(a)), 0.0)
+        plan = strategies.plan_transition(a, edge() | {"beat_profile": off}, {}, {})
+        self.assertIn(plan["strategy"], mixer.OFF_BEAT_TYPES)
+        self.assertFalse(plan["tempo_matched"])
+
     def test_grid_is_fitted_to_the_kicks_or_not_trusted(self):
         rate, period = 44100, 60 / 127
         t = np.arange(int(.08 * rate)) / rate

@@ -29,6 +29,7 @@ import numpy as np
 from detect import BASS_LOOP_BEATS, drumminess, fade_start, find_groove, find_snare, pad_at_end, pad_at_start
 from dsp import ramp_time
 from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MIX_TYPES, MUTE_DB, OFF_BEAT_TYPES,
+                   MAX_BEAT_LAG_SEC, beat_lag,
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
                    NoFit, allows, allows_either, _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
                    swap_points, two_fades,
@@ -255,8 +256,13 @@ def _choose(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str,
             taste: Taste, note: Callable[[str], None], stems_a, stems_c,
             allowed: frozenset[str] | None = None) -> dict:
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
-    if not (a.trusted and c.trusted):
+    together = a.trusted and c.trusted
+    if together and tempo_rate(a.bpm, c.bpm, MAX_TRANSITION_SPEEDUP)[1]:
+        together = abs(beat_lag(a, c)) <= MAX_BEAT_LAG_SEC
+    if not together:
         note("The beat of these songs is not certain enough to mix to")
+        a.trusted = c.trusted = False
+        map_a, map_c = map_a | {"grid_trusted": False}, map_c | {"grid_trusted": False}
         allowed = OFF_BEAT_TYPES if allowed is None else allowed & OFF_BEAT_TYPES
     plan = None
     if stems_a is not None and stems_c is not None:
