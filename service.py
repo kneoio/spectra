@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -26,7 +27,8 @@ from starlette.concurrency import run_in_threadpool
 import language
 from analysis import analyze, get_model_bundle, is_music, beat_attacks, edge_listen, spectral_map
 from transition import transition_report
-from db import add_language_label, get_original_file_key, get_song_tags, save_analysis
+from db import (add_language_label, claim_pending, clear_pending, get_original_file_key, get_song_tags,
+                mark_pending, pending_analyses, save_analysis)
 from models_setup import ensure_models
 from storage import download_to_temp
 import live
@@ -35,6 +37,11 @@ import security
 DEFAULT_MIX_SECONDS = 30.0
 # New songs get their stems (stems.py) when analyzed, where torch and demucs are installed.
 STEMS_ON_ANALYZE = os.environ.get("SPECTRA_STEMS_ON_ANALYZE", "1") == "1"
+# Analyses a restart cut off are run again at startup. Off unless set (the Docker
+# image does): a local run must not work through production's songs.
+RESUME_ANALYSES = os.environ.get("SPECTRA_RESUME_ANALYSES") == "1"
+# Tries after the first run, so a song that takes the process down can't loop.
+MAX_RESUMES = 2
 DEFAULT_MIX_FORMAT = "opus"
 MEDIA_TYPES = {"opus": "audio/ogg", "wav": "audio/wav"}
 MIX_JOB_TTL_SECONDS = 1800
@@ -117,6 +124,8 @@ async def lifespan(app: FastAPI):
     get_model_bundle()  # build all TF graphs once, kept resident for the process lifetime
     reaper = asyncio.create_task(_reap_mix_jobs())
     live.start()
+    if RESUME_ANALYSES:
+        threading.Thread(target=_resume_analyses, name="resume-analyses", daemon=True).start()
     yield
     reaper.cancel()
     await live.stop()
@@ -919,7 +928,26 @@ def _label_language(sound_fragment_id: str, code: str) -> None:
         logger.warning("Language label of SF=%s not set: %s", sound_fragment_id, e)
 
 
-def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
+def _resume_analyses() -> None:
+    """Run the analyses still due from before this start, one at a time."""
+    try:
+        due = pending_analyses()
+    except Exception:
+        logger.exception("Pending analyses not read")
+        return
+    for sound_fragment_id, token in due:
+        try:
+            if claim_pending(sound_fragment_id, token, MAX_RESUMES):
+                logger.info("Resuming analysis of SF=%s", sound_fragment_id)
+                _analyze_and_store(sound_fragment_id, None, token)
+            else:
+                clear_pending(sound_fragment_id, token)
+                logger.warning("Analysis of SF=%s given up", sound_fragment_id)
+        except Exception:
+            logger.exception("Analysis of SF=%s not resumed", sound_fragment_id)
+
+
+def _analyze_and_store(sound_fragment_id: str, path: str | None, token: str | None = None) -> None:
     local_path, is_temp = None, False
     try:
         local_path, is_temp = _resolve_file(sound_fragment_id, path)
@@ -935,6 +963,8 @@ def _analyze_and_store(sound_fragment_id: str, path: str | None) -> None:
                 if sung["code"]:
                     _label_language(sound_fragment_id, sung["code"])
             _store_stems(sound_fragment_id, local_path)
+            if token:
+                clear_pending(sound_fragment_id, token)
         else:
             logger.warning("SF=%s not found in DB; analysis discarded", sound_fragment_id)
     except Exception:
@@ -952,7 +982,12 @@ def analyze_track(request: AnalyzeRequest, background_tasks: BackgroundTasks) ->
     analysis in the background. On success the result is written to the
     SoundFragment's `add_info` column — it does NOT come back in the HTTP
     response."""
-    background_tasks.add_task(_analyze_and_store, request.soundFragmentId, request.path)
+    try:
+        token = mark_pending(request.soundFragmentId)
+    except Exception as e:
+        token = None
+        logger.warning("Analysis of SF=%s not marked pending: %s", request.soundFragmentId, e)
+    background_tasks.add_task(_analyze_and_store, request.soundFragmentId, request.path, token)
     return {"status": "accepted", "soundFragmentId": request.soundFragmentId}
 
 

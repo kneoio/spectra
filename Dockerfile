@@ -30,6 +30,7 @@ COPY . .
 
 ENV PATH="/app/.venv/bin:$PATH"
 ENV FORWARDED_ALLOW_IPS=*
+ENV SPECTRA_RESUME_ANALYSES=1
 EXPOSE 38795
 
 CMD ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "38795"]

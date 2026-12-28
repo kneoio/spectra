@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 
 import psycopg2
 from dotenv import load_dotenv
@@ -7,8 +8,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # datanest's DB (moon). Spectra UPDATEs the analysis result onto an existing
-# SoundFragment row, adds its stems as _files rows and its language label; it never
-# deletes.
+# SoundFragment row, adds its stems as _files rows and its language label. The only
+# rows it deletes are language labels it added itself.
 DB_HOST = os.environ.get("SPECTRA_DB_HOST", "127.0.0.1")
 DB_PORT = int(os.environ.get("SPECTRA_DB_PORT", "8572"))
 DB_NAME = os.environ.get("SPECTRA_DB_NAME", "moon")
@@ -93,19 +94,73 @@ def insert_stem_files(sound_fragment_id: str, files: list[dict]) -> None:
         conn.close()
 
 
-def save_analysis(sound_fragment_id: str, metadata: dict) -> int:
-    """Write the analysis result into the SoundFragment's `add_info` jsonb column.
-    Returns the number of rows updated (0 if the id doesn't exist)."""
+# add_info as an object, whatever is stored there.
+_ADD_INFO = "(CASE WHEN jsonb_typeof(add_info) = 'object' THEN add_info ELSE '{}'::jsonb END)"
+# The song's pending analysis: {"token", "attempts"}, see mark_pending.
+_PENDING_TOKEN = "add_info->'analysis_pending'->>'token'"
+
+
+def _execute(sql: str, args: tuple) -> int:
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute(
-                f"UPDATE {SF_TABLE} SET add_info = %s WHERE id = %s",
-                (json.dumps(metadata), sound_fragment_id),
-            )
+            cur.execute(sql, args)
             return cur.rowcount
     finally:
         conn.close()
+
+
+def save_analysis(sound_fragment_id: str, metadata: dict) -> int:
+    """Merge the analysis result into the SoundFragment's `add_info` jsonb column;
+    keys it doesn't carry (an earlier language, the pending mark) stay.
+    Returns the number of rows updated (0 if the id doesn't exist)."""
+    return _execute(
+        f"UPDATE {SF_TABLE} SET add_info = {_ADD_INFO} || %s::jsonb WHERE id = %s",
+        (json.dumps(metadata), sound_fragment_id),
+    )
+
+
+def mark_pending(sound_fragment_id: str) -> str | None:
+    """Record that the song's analysis is due, so a restart doesn't lose it.
+    Returns the mark's token; None if there is no such song. A newer mark
+    replaces an older one."""
+    token = uuid.uuid4().hex
+    updated = _execute(
+        f"UPDATE {SF_TABLE} SET add_info = {_ADD_INFO} || "
+        "jsonb_build_object('analysis_pending', jsonb_build_object('token', %s::text, 'attempts', 0)) "
+        "WHERE id = %s",
+        (token, sound_fragment_id),
+    )
+    return token if updated else None
+
+
+def pending_analyses() -> list[tuple[str, str]]:
+    """(SoundFragment id, token) of every analysis still due."""
+    conn = _connect()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(f"SELECT id::text, {_PENDING_TOKEN} FROM {SF_TABLE} "
+                        f"WHERE {_PENDING_TOKEN} IS NOT NULL")
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def claim_pending(sound_fragment_id: str, token: str, limit: int) -> bool:
+    """Count one more try at a due analysis; False if it has had `limit` tries
+    or the mark is no longer this one."""
+    return _execute(
+        f"UPDATE {SF_TABLE} SET add_info = jsonb_set(add_info, '{{analysis_pending,attempts}}', "
+        "to_jsonb((add_info->'analysis_pending'->>'attempts')::int + 1)) "
+        f"WHERE id = %s AND {_PENDING_TOKEN} = %s "
+        "AND (add_info->'analysis_pending'->>'attempts')::int < %s",
+        (sound_fragment_id, token, limit),
+    ) == 1
+
+
+def clear_pending(sound_fragment_id: str, token: str) -> None:
+    _execute(f"UPDATE {SF_TABLE} SET add_info = add_info - 'analysis_pending' "
+             f"WHERE id = %s AND {_PENDING_TOKEN} = %s", (sound_fragment_id, token))
 
 
 # Whisper's language code -> identifier of its sound_fragment label in __labels.
@@ -120,21 +175,38 @@ LANGUAGE_LABELS = {
 
 def add_language_label(sound_fragment_id: str, code: str) -> str | None:
     """Put the language's label on the SoundFragment, keeping its other labels.
+    add_info.language_label remembers a label added here, so that one, and never
+    a label someone else set, is removed when the language changes.
     Returns the label's identifier; None if the language has none in __labels
     (labels are not made here)."""
     identifier = LANGUAGE_LABELS.get(code)
-    if identifier is None:
-        return None
+    label_id = "SELECT id FROM __labels WHERE identifier = %s AND category = 'sound_fragment'"
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("SELECT id FROM __labels WHERE identifier = %s AND category = 'sound_fragment'",
-                        (identifier,))
+            cur.execute(f"SELECT add_info->>'language_label' FROM {SF_TABLE} WHERE id = %s FOR UPDATE",
+                        (sound_fragment_id,))
             row = cur.fetchone()
             if row is None:
                 return None
+            previous = row[0]
+            if previous and previous != identifier:
+                cur.execute("DELETE FROM mixpla__sound_fragment_labels WHERE id = %s "
+                            f"AND label_id IN ({label_id})", (sound_fragment_id, previous))
+                cur.execute(f"UPDATE {SF_TABLE} SET add_info = add_info - 'language_label' WHERE id = %s",
+                            (sound_fragment_id,))
+            if identifier is None:
+                return None
+            cur.execute(label_id, (identifier,))
+            label = cur.fetchone()
+            if label is None:
+                return None
             cur.execute("INSERT INTO mixpla__sound_fragment_labels (id, label_id) VALUES (%s, %s) "
-                        "ON CONFLICT DO NOTHING", (sound_fragment_id, row[0]))
+                        "ON CONFLICT DO NOTHING", (sound_fragment_id, label[0]))
+            if cur.rowcount:
+                cur.execute(f"UPDATE {SF_TABLE} SET add_info = {_ADD_INFO} || "
+                            "jsonb_build_object('language_label', %s::text) WHERE id = %s",
+                            (identifier, sound_fragment_id))
             return identifier
     finally:
         conn.close()
