@@ -161,7 +161,7 @@ def beat_roll(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
 def chop(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
     """For run_sec: the sound at `at` cut into the pattern's ever shorter pieces,
     each played higher than the last (an octave up by the end) under rising
-    noise; what is left of run_sec after the pattern is silent."""
+    noise."""
     beat = effect["beat_sec"]
     out = np.zeros((int(round(effect["run_sec"] * sr)), 2))
     beats_in_all = sum(beats * times for beats, times in effect["pattern"])

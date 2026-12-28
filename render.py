@@ -335,6 +335,13 @@ def _c_stems(stems, sr: int, plan: dict, keylock: bool, n: int) -> dict[str, np.
 
 
 C_CLIP_MARGIN_SEC = 10.0
+# A transition is no louder than the songs: than this percentile of their blocks
+# of this length, this long before and after it.
+LEVEL_REFERENCE_SEC = 8.0
+LEVEL_BLOCK_SEC = 0.1
+LEVEL_PERCENTILE = 95
+LEVEL_WINDOW_BLOCKS = 4  # loudness is measured over this many blocks
+LEVEL_EDGE_SEC = 0.2
 SHAPE_LEAD_SEC = 8.0
 
 
@@ -422,7 +429,41 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     mix = np.zeros((total_len, 2), dtype=np.float64)
     mix[:len(a_mixed)] += a_mixed
     mix[c_start_sample:c_start_sample + len(c_mixed)] += c_mixed
+    i0 = int(round(plan["a"]["mix_start_sec"] * sr))
+    after = c_shaped[len(a_mixed) - c_start_sample:] * (10 ** (gain_db[len(a_mixed) - c_start_sample:] / 20))[:, None]
+    hold_level(mix[i0:len(a_mixed)], sr, [a_audio[max(0, i0 - int(LEVEL_REFERENCE_SEC * sr)):i0],
+                                          after[:int(LEVEL_REFERENCE_SEC * sr)]])
     return mix
+
+
+def _short_levels(x: np.ndarray, size: int) -> np.ndarray:
+    """RMS of x in blocks of size samples."""
+    n = len(x) // size
+    power = (x[:n * size] ** 2).reshape(n, size, -1).mean(axis=(1, 2))
+    return np.sqrt(np.maximum(ndimage.uniform_filter1d(power, LEVEL_WINDOW_BLOCKS, mode="nearest"), 0.0))
+
+
+def hold_level(mix: np.ndarray, sr: int, songs: list[np.ndarray]) -> None:
+    """Turn the transition `mix` down, in place, wherever it is louder than the
+    songs around it are by themselves. It is never turned up, and its first and
+    last moments are left alone so that it still joins them."""
+    size = int(LEVEL_BLOCK_SEC * sr)
+    own = [_short_levels(song, size) for song in songs if len(song) >= size]
+    levels = _short_levels(mix, size)
+    if not own or not len(levels):
+        return
+    ceiling = max(float(np.percentile(x, LEVEL_PERCENTILE)) for x in own)
+    if ceiling <= 0:
+        return
+    gain = np.minimum(1.0, ceiling / np.maximum(levels, 1e-12))
+    # Down a block before the loud one, up a block after it.
+    gain = ndimage.minimum_filter1d(gain, LEVEL_WINDOW_BLOCKS + 1, mode="nearest")
+    gain = np.interp(np.arange(len(mix)), (np.arange(len(gain)) + 0.5) * size, gain)
+    edge = min(int(LEVEL_EDGE_SEC * sr), len(mix) // 2)
+    fade = np.linspace(0, 1, edge)
+    gain[:edge] = 1 + (gain[:edge] - 1) * fade
+    gain[len(gain) - edge:] = 1 + (gain[len(gain) - edge:] - 1) * fade[::-1]
+    mix *= gain[:, None]
 
 
 def _oversampled_peaks(mix: np.ndarray) -> np.ndarray:

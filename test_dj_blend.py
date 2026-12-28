@@ -107,10 +107,7 @@ class SpeechTest(unittest.TestCase):
                 gain = sum(render._stem_gain(curves[k][name], 8000, 1000) for k in ("a", "c"))
                 if loop:  # C's drums join A's on top
                     gain = np.minimum(gain, 1)
-                # Both kinds stop for a beat before C drops in.
-                drop = round(result["stem_drop_sec"] * 1000)
-                self.assertLess(gain[drop - 400:drop].max(), .01)
-                gain = np.delete(gain, np.r_[0:20, drop - 520:drop + 20])
+                # No stop anywhere: something is always playing.
                 self.assertGreater(gain.min(), .93)
                 self.assertAlmostEqual(gain[1000], 1, delta=.2)
 
@@ -127,12 +124,21 @@ class SpeechTest(unittest.TestCase):
         self.assertGreater(render._stem_gain(curves["a"]["vocals"], 8000, 1000)[at], .99)
         self.assertLess(render._stem_gain(curves["c"]["vocals"], 8000, 1000)[at], .01)
 
-    def test_chop_drop_ends_in_a_stop(self):
+    def test_chop_drop_plays_right_up_to_the_drop(self):
         effect = {"beat_sec": 0.5, "pattern": strategies.CHOP, "run_sec": 4.0, "level": 0.8}
         out = effects.chop(probe(8, 300), SR, 2 * SR, effect)
         self.assertEqual(len(out), 4 * SR)
         self.assertGreater(np.abs(out[:3 * SR]).max(), 0.1)
-        self.assertEqual(np.abs(out[int(3.5 * SR):]).max(), 0.0)
+        self.assertGreater(np.abs(out[int(3.5 * SR):]).max(), 0.1)
+
+    def test_a_transition_is_never_louder_than_the_songs(self):
+        song = probe(4, 300)
+        mix = np.concatenate([song, song * 3, song])
+        render.hold_level(mix, SR, [song, song * 0.5])
+        for start in range(5 * SR, 7 * SR, SR // 2):
+            self.assertLess(rms(mix[start:start + SR // 2]), rms(song) * 1.05)
+        np.testing.assert_allclose(mix[:3 * SR], song[:3 * SR])
+        np.testing.assert_allclose(mix[9 * SR:], song[1 * SR:])
 
     def test_handoff_matches_actual_rendered_samples(self):
         x = probe(24, 455)
