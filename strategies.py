@@ -139,7 +139,6 @@ STEM_CUT_SEC = 0.01
 MASHUP_VOICE_SHARE = 0.5
 MASHUP_CHANCE = 0.6
 MASHUP_DRUMS_SHARE = 0.75
-MASHUP_BASS_SHARE = 0.5
 # Extended stem blend: where the match is near perfect and A's rhythm repeats bar
 # after bar, A's last bars before the swap (four, two or one) are played again
 # for one of EXTEND_BEATS more beats, without A's voice, while C's drums join
@@ -388,7 +387,6 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
                   and on_a["vocals"][:beats - beats // 4].mean() >= MASHUP_VOICE_SHARE
                   # The voice needs C's beat under it from the first moment.
                   and on_c["drums"][0] and on_c["drums"][:beats - beats // 4].mean() >= MASHUP_DRUMS_SHARE
-                  and on_c["bass"][:beats - beats // 4].mean() >= MASHUP_BASS_SHARE
                   and (not allows_either(allowed, Strategy.STEM_BLEND)
                        or _variation(a, c, "mashup").random() < MASHUP_CHANCE))
         if mashup or allows_either(allowed, Strategy.STEM_BLEND):
