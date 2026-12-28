@@ -9,7 +9,7 @@ load_dotenv()
 
 # datanest's DB (moon). Spectra UPDATEs the analysis result onto an existing
 # SoundFragment row, adds its stems as _files rows and its language label. The only
-# rows it deletes are language labels it added itself.
+# rows it deletes are other language labels of a song whose language it detected.
 DB_HOST = os.environ.get("SPECTRA_DB_HOST", "127.0.0.1")
 DB_PORT = int(os.environ.get("SPECTRA_DB_PORT", "8572"))
 DB_NAME = os.environ.get("SPECTRA_DB_NAME", "moon")
@@ -174,39 +174,29 @@ LANGUAGE_LABELS = {
 
 
 def add_language_label(sound_fragment_id: str, code: str) -> str | None:
-    """Put the language's label on the SoundFragment, keeping its other labels.
-    add_info.language_label remembers a label added here, so that one, and never
-    a label someone else set, is removed when the language changes.
-    Returns the label's identifier; None if the language has none in __labels
-    (labels are not made here)."""
+    """Make the language's label the SoundFragment's only language label, also
+    over one set by hand; its other labels stay.
+    Returns the label's identifier; None, changing nothing, if the language has
+    none in __labels (labels are not made here)."""
     identifier = LANGUAGE_LABELS.get(code)
-    label_id = "SELECT id FROM __labels WHERE identifier = %s AND category = 'sound_fragment'"
+    if identifier is None:
+        return None
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute(f"SELECT add_info->>'language_label' FROM {SF_TABLE} WHERE id = %s FOR UPDATE",
-                        (sound_fragment_id,))
+            cur.execute("SELECT id FROM __labels WHERE identifier = %s AND category = 'sound_fragment'",
+                        (identifier,))
             row = cur.fetchone()
             if row is None:
                 return None
-            previous = row[0]
-            if previous and previous != identifier:
-                cur.execute("DELETE FROM mixpla__sound_fragment_labels WHERE id = %s "
-                            f"AND label_id IN ({label_id})", (sound_fragment_id, previous))
-                cur.execute(f"UPDATE {SF_TABLE} SET add_info = add_info - 'language_label' WHERE id = %s",
-                            (sound_fragment_id,))
-            if identifier is None:
-                return None
-            cur.execute(label_id, (identifier,))
-            label = cur.fetchone()
-            if label is None:
-                return None
+            cur.execute(
+                "DELETE FROM mixpla__sound_fragment_labels WHERE id = %s AND label_id IN "
+                "(SELECT id FROM __labels WHERE category = 'sound_fragment' AND identifier = ANY(%s) "
+                "AND identifier <> %s)",
+                (sound_fragment_id, list(LANGUAGE_LABELS.values()), identifier),
+            )
             cur.execute("INSERT INTO mixpla__sound_fragment_labels (id, label_id) VALUES (%s, %s) "
-                        "ON CONFLICT DO NOTHING", (sound_fragment_id, label[0]))
-            if cur.rowcount:
-                cur.execute(f"UPDATE {SF_TABLE} SET add_info = {_ADD_INFO} || "
-                            "jsonb_build_object('language_label', %s::text) WHERE id = %s",
-                            (identifier, sound_fragment_id))
+                        "ON CONFLICT DO NOTHING", (sound_fragment_id, row[0]))
             return identifier
     finally:
         conn.close()
