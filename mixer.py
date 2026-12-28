@@ -70,6 +70,24 @@ class Strategy(StrEnum):
     STEM_BLEND = "stem_blend"
     EXTENDED_STEM_BLEND = "extended_stem_blend"
     TEMPO_RAMP = "tempo_ramp"
+    # The same mixes with one more, more radical layer (plus.py).
+    BEAT_MATCH_PLUS = "beat_match_plus"
+    STEM_BLEND_PLUS = "stem_blend_plus"
+    EXTENDED_STEM_BLEND_PLUS = "extended_stem_blend_plus"
+    TEMPO_RAMP_PLUS = "tempo_ramp_plus"
+    KICK_HOLD_PLUS = "kick_hold_plus"
+    BASS_HOLD_PLUS = "bass_hold_plus"
+    SNARE_HOLD_PLUS = "snare_hold_plus"
+    PAD_HOLD_PLUS = "pad_hold_plus"
+    PAD_BLEND_PLUS = "pad_blend_plus"
+    ECHO_OUT_PLUS = "echo_out_plus"
+    BIG_ECHO_OUT_PLUS = "big_echo_out_plus"
+    REVERB_OUT_PLUS = "reverb_out_plus"
+    BIG_REVERB_OUT_PLUS = "big_reverb_out_plus"
+    FILTER_SWEEP_PLUS = "filter_sweep_plus"
+    TAPE_STOP_PLUS = "tape_stop_plus"
+    BEAT_ROLL_PLUS = "beat_roll_plus"
+    NOISE_RISER_PLUS = "noise_riser_plus"
 
     @property
     def label(self) -> str:
@@ -90,6 +108,15 @@ class NoFit(ValueError):
 def allows(allowed: frozenset[str] | None, name: str) -> bool:
     """Whether a list of mix types (None: no list) lets `name` be used."""
     return allowed is None or name in allowed
+
+
+def plus_name(name: str) -> str:
+    return f"{name}_plus"
+
+
+def allows_either(allowed: frozenset[str] | None, name: str) -> bool:
+    """Whether the list lets mix `name` or its plus version be planned."""
+    return allows(allowed, name) or allows(allowed, plus_name(name))
 
 
 def mix_list(names: list[str] | None) -> frozenset[str] | None:

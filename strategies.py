@@ -29,10 +29,11 @@ from detect import BASS_LOOP_BEATS, drumminess, fade_start, find_groove, find_sn
 from dsp import ramp_time
 from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, CONTEXT_SEC, MUTE_DB,
                    VOCAL_CLASH_SHARE, VOCAL_STEP_SEC, Strategy, Track, _automation, _beat_grid, _content_bounds,
-                   NoFit, allows, _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
+                   NoFit, allows, allows_either, _score, bass_swap, build_plan, gain_db, keyframer, keys_clash, plan_mix, tempo_curve, tempo_rate,
                    swap_points, two_fades,
                    vocal_share)
 from render import RENDER_SR, STEMS
+import plus
 from taste import Taste
 
 # In a transition C must not be heard slowing down after the mix, so it may be
@@ -75,7 +76,7 @@ RAMP_OVERLAP_BEATS = (16, 32)
 EFFECT_LEAD_BEATS = 4
 EFFECT_BPM_RANGE = (80.0, 160.0)
 BIG_ROOM_SEC = 4.0
-BIG_ONE_IN = 4
+BIG_ONE_IN = 2
 FILTER_BEATS = [8, 16, 16, 24]
 FILTER_MIN_BEATS = 8
 # A's and C's drums, not matched, are heard together at most this long.
@@ -90,12 +91,12 @@ TAME = {"tail_beats": 0.75, "tail_sec": 0.75, "level": 0.8, "decay_sec": 0.8}
 # steady), times how well the ending suits the music (taste.Taste.fit). The drops
 # count this much more where a blend would clash, as A and C do not overlap.
 ENDINGS = {
-    "reverb": (3.0, 0.0, False),
-    "echo": (1.0, 3.0, True),
+    "reverb": (2.0, 0.0, False),
+    "echo": (1.0, 2.0, True),
     "filter": (0.0, 1.0, False),
-    "tape_stop": (0.0, 0.4, False),
-    "beat_roll": (0.0, 0.4, True),
-    "riser": (0.3, 0.4, False),
+    "tape_stop": (0.2, 1.0, False),
+    "beat_roll": (0.2, 1.0, True),
+    "riser": (0.8, 1.2, False),
 }
 DROPS = ("tape_stop", "beat_roll", "riser")
 DROP_CLASH = 2.0
@@ -171,14 +172,15 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
                     vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None,
                     music_a: dict | None = None, music_c: dict | None = None,
                     note: Callable[[str], None] | None = None, stems_a=None, stems_c=None,
-                    allowed: frozenset[str] | None = None) -> dict:
+                    allowed: frozenset[str] | None = None, with_plus: bool = True) -> dict:
     """The plan for a transition clip: a special strategy where the songs allow
     one, else plan_mix. A held A plays past its own audio (see a.hold). vocals_a
     and vocals_c (analysis.vocal_segments) keep the voices from meeting; music_a
     and music_c (analysis.edge_listen) let the music have a say (see taste.py).
     `note` is told, in words, how the choice goes. stems_a and stems_c are the
     stems of A's tail and C's head (stems.EdgeStems), where known. With
-    `allowed`, only those strategies; NoFit if none of them fits."""
+    `allowed`, only those strategies; NoFit if none of them fits. Without
+    with_plus (a clip the DJ speaks over) never a plus version."""
     tell = note or (lambda text: None)
     reasons: list[str] = []
 
@@ -203,6 +205,13 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
             without = rules["strategy_name"]
             note(f"Without AI the rules would choose {without}")
     by_ai = without is not None
+    base = plan["strategy"]
+    c = Track(map_c, vocals_c)
+    draw = _variation(Track(map_a, vocals_a), c, "plus").random()
+    if with_plus and plus.wants_plus(allowed, base, draw):
+        plan = plus.choose(plan, c)
+    elif not allows(allowed, base):
+        raise NoFit("no allowed mix fits these songs")
     note(f"{'AI' if by_ai else 'Rules'} chose {plan['strategy_name']}")
     plan["decision"] = {"by": "ai" if by_ai else "rules", "heard": taste.heard(), "without_ai": without,
                         "reasons": reasons[-MAX_REASONS:]}
@@ -225,7 +234,7 @@ def _transition(a: Track, c: Track, map_a: dict, map_c: dict, attack_a: dict, at
                 vocals_a: list[dict] | None, vocals_c: list[dict] | None, taste: Taste,
                 note: Callable[[str], None], allowed: frozenset[str] | None = None) -> dict:
     def listed(plan: dict | None) -> dict | None:
-        return plan if plan and allows(allowed, plan["strategy"]) else None
+        return plan if plan and allows_either(allowed, plan["strategy"]) else None
 
     hold_beats = _vary(_variation(a, c), list(HOLD_BEATS_CHOICES))
     plan = listed(_pad_plan(a, c, note))
@@ -331,7 +340,7 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
     if keys_clash(a, c):
         last_voice = min(last_voice, swap)
     loop = None
-    if allows(allowed, Strategy.EXTENDED_STEM_BLEND):
+    if allows_either(allowed, Strategy.EXTENDED_STEM_BLEND):
         loop = _stem_loop(a, c, plan, stems_a, stems_c, swap, beat, offset_a)
     if loop:
         # A's voice is gone before its bars come round again.
@@ -407,7 +416,7 @@ def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vo
     else:
         note(f"Both songs have stems: drums and bass swap on beat {swap + 1} of {beats}, {voices}")
         strategy = Strategy.STEM_BLEND
-    if not allows(allowed, strategy):
+    if not allows_either(allowed, strategy):
         return None
     plan |= {"strategy": strategy.value, "strategy_name": strategy.label, "stem_automation": stem_automation}
     return plan
@@ -842,7 +851,7 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
     for kind, (soft_weight, drummy_weight, needs_steady) in ENDINGS.items():
         weight = soft_weight if soft else drummy_weight
         if (weight > 0 and (steady or not needs_steady)
-                and any(allows(allowed, name) for name in ENDING_STRATEGIES[kind])):
+                and any(allows_either(allowed, name) for name in ENDING_STRATEGIES[kind])):
             weights[kind] = weight * taste.fit(kind) * (DROP_CLASH if clash and kind in DROPS else 1.0)
     pick = _variation(a, c, "ending")
     if weights:
@@ -855,7 +864,7 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
         kind = kinds[int(pick.choice(len(kinds), p=p / p.sum()))]
         if kind in ("reverb", "echo"):
             # ENDING_STRATEGIES lists the plain ring-out first, the big one second.
-            big = drastic if allows(allowed, ENDING_STRATEGIES[kind][drastic]) else not drastic
+            big = drastic if allows_either(allowed, ENDING_STRATEGIES[kind][drastic]) else not drastic
             plan = _ring_plan(a, c, cut, c_in, beat, rng, big, clash, kind)
         elif kind == "filter":
             plan = _filter_plan(a, c, cut, c_in, beat, rng)

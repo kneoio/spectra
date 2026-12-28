@@ -22,6 +22,7 @@ from scipy import ndimage, signal
 from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim, ramp_time
 from effects import end_with_effect, sweep
 from holds import held_a
+import plus
 
 FFMPEG_PATH = os.environ.get("FFMPEG_PATH", "ffmpeg")
 RENDER_SR = 44100
@@ -400,6 +401,7 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
         gain_db *= np.clip(1 - np.arange(len(c_out)) / ((c_gain_release_sec - delay) * sr), 0.0, 1.0)
     c_shaped = c_out if use_stems else _shaped(c_out, automation, "c_db", sr, t0=delay)
     c_mixed = c_shaped * (10 ** (gain_db / 20))[:, None]
+    a_mixed, c_mixed = plus.apply(a_mixed, c_mixed, sr, plan)
 
     c_start_sample = int(round((plan["a"]["mix_start_sec"] + delay) * sr))
     total_len = max(len(a_mixed), c_start_sample + len(c_mixed))

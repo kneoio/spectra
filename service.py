@@ -286,6 +286,7 @@ def _check_plan(plan_json: str) -> dict:
         # Only the planner may make A play past its own audio, change A's tempo or
         # make C come in late; a plan without them is no longer that strategy.
         dropped = [plan["a"].pop("hold", None), plan["a"].pop("effect", None), plan["a"].pop("ramp", None),
+                   plan.pop("plus", None),
                    plan["c"].pop("delay_sec", None), plan.pop("stem_automation", None)]
         # A user's plan was not chosen by the planner.
         plan.pop("decision", None)
@@ -442,7 +443,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
               get_stems: Callable[[], dict | None] | None = None, *,
               dj_seconds: float | None = None,
-              allowed: frozenset[str] | None = None) -> tuple[dict, dict | None]:
+              allowed: frozenset[str] | None = None, with_plus: bool = True) -> tuple[dict, dict | None]:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
@@ -489,7 +490,7 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         progress("Choosing the mix")
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
                                note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"],
-                               allowed=allowed)
+                               allowed=allowed, with_plus=with_plus)
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c, dj_seconds=dj_seconds)
     return _absolutize_plan(plan, map_a["segment_offset_sec"]), stems
@@ -808,20 +809,20 @@ async def mix_job_result(job_id: str) -> FileResponse:
 
 
 def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, fragment_c_id: str,
-               log: Callable[[str], None]) -> tuple[dict, dict | None]:
+               log: Callable[[str], None], with_plus: bool = True) -> tuple[dict, dict | None]:
     """The plan of a live show's transition, as /mix/jobs makes it."""
     get_stems = None
     if strategies:
         get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, path_a, path_c, log)  # noqa: E731
     plan, stems = _plan_for(path_a, path_c, None, None, DEFAULT_MIX_SECONDS, DEFAULT_MIX_GRID, strategies, log,
-                            get_stems)
+                            get_stems, with_plus=with_plus)
     log(f"planned: {_plan_summary(plan)}")
     return plan, stems
 
 
 def _render_pair(path_a: str, path_c: str, a: str, c: str, log: Callable[[str], None],
-                 render_pair: Callable) -> tuple[float, str, float, str]:
-    plan, stems = _live_plan(path_a, path_c, True, a, c, log)
+                 render_pair: Callable, with_plus: bool = True) -> tuple[float, str, float, str]:
+    plan, stems = _live_plan(path_a, path_c, True, a, c, log, with_plus)
     return (render_pair(plan, stems), plan.get("strategy", "classic"), *plan_stretch(plan))
 
 
@@ -977,7 +978,8 @@ async def voice_mix(fragment_c_id: uuid.UUID = Form(...), voices: list[UploadFil
             path_a, path_c = await _mix_sources(None, None, None, owned, a, c)
             entry, strategy, rate, stretch = await run_in_threadpool(
                 _render_pair, path_a, path_c, a, c, lambda step: logger.info("Voice [%s] %s", ref, step),
-                lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems))
+                lambda plan, stems: render_voice(path_c, paths, gains, output, path_a, plan, stems),
+                False)  # no plus under the DJ: the words stay clear
         else:
             path_c, temporary = await run_in_threadpool(_resolve_file, c, None)
             if temporary:

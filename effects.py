@@ -172,9 +172,10 @@ def riser(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
     return out * effect["level"] * rms(a[at:at + n]) / rms(out[n - peak:n])
 
 
-def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str) -> np.ndarray:
+def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str, resonance: float = 0.0) -> np.ndarray:
     """Moving filter: position 0 is the untouched sound, 1 the strongest filter
-    (highpass: bass gone up to 6 kHz; lowpass: only the bottom left)."""
+    (highpass: bass gone up to 6 kHz; lowpass: only the bottom left). With
+    resonance the filter rings at its cutoff, this much on top."""
     cutoffs = SWEEP_CUTOFFS_HZ if kind == "high" else SWEEP_CUTOFFS_HZ[::-1]
     steps = len(cutoffs)
     place = np.clip(position, 0, 1) * steps
@@ -183,7 +184,11 @@ def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str) -> np.ndarray
         weight = np.clip(1 - np.abs(place - i), 0, 1)
         if weight.any():
             sos = signal.butter(2, hz, kind, fs=sr, output="sos")
-            out += signal.sosfiltfilt(sos, x, axis=0) * weight[:, None]
+            filtered = signal.sosfiltfilt(sos, x, axis=0)
+            if resonance:
+                peak = signal.iirpeak(hz, 3.0, fs=sr)
+                filtered += resonance * signal.lfilter(*peak, x, axis=0)
+            out += filtered * weight[:, None]
     return out
 
 
