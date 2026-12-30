@@ -26,6 +26,7 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 import language
+import mixlog
 from analysis import analyze, get_model_bundle, is_music, beat_attacks, edge_listen, spectral_map
 from transition import transition_report
 from db import (add_language_label, claim_pending, clear_pending, get_original_file_key, get_song_tags,
@@ -76,6 +77,7 @@ class MixJob:
     format: str = DEFAULT_MIX_FORMAT
     plan: dict | None = None
     error: str | None = None
+    names: dict = field(default_factory=dict)  # the uploaded songs, for mixlog
 
 
 @dataclass
@@ -125,6 +127,7 @@ async def lifespan(app: FastAPI):
     get_model_bundle()  # build all TF graphs once, kept resident for the process lifetime
     reaper = asyncio.create_task(_reap_mix_jobs())
     live.start()
+    mixlog.enabled = True
     if RESUME_ANALYSES:
         threading.Thread(target=_resume_analyses, name="resume-analyses", daemon=True).start()
     yield
@@ -394,6 +397,12 @@ def _song_info(path: str) -> dict | None:
         return None
 
 
+def _names(file_a: UploadFile | None, file_c: UploadFile | None) -> dict:
+    """The names of the uploaded songs, for mixlog."""
+    a, c = _upload(file_a), _upload(file_c)
+    return {"file_a": a and a.filename, "file_c": c and c.filename}
+
+
 async def _mix_sources(file_a: UploadFile | None, file_c: UploadFile | None,
                        analysis: MixAnalysis | None, owned: list[str],
                        fragment_a_id: str | None = None, fragment_c_id: str | None = None) -> tuple[str, str]:
@@ -453,7 +462,8 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
               grid: str, use_strategies: bool, progress: Callable[[str], None] = lambda name: None,
               get_stems: Callable[[], dict | None] | None = None, *,
               dj_seconds: float | None = None,
-              allowed: frozenset[str] | None = None, with_plus: bool = True) -> tuple[dict, dict | None]:
+              allowed: frozenset[str] | None = None, with_plus: bool = True,
+              made_for: dict | None = None) -> tuple[dict, dict | None]:
     """The plan to render: the user's plan as given, else a fresh one on the
     analysis's maps or on new maps of the two files. Only with use_strategies
     (transition clips of /mix) may it use the special strategies of
@@ -461,7 +471,8 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
     use_strategies what the AI models heard and how the choice of strategy goes.
     Returns the plan and the stems it was made with: get_stems gives them
     (stored, or made now, which takes a while), and is only asked where a stem
-    blend could come of them (strategies.may_stem_blend)."""
+    blend could come of them (strategies.may_stem_blend). A mix planned with
+    strategies is recorded (mixlog) with made_for: who it is for and which songs."""
     if plan is not None:
         return plan, None
     if analysis:
@@ -500,9 +511,11 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         tail_sec = map_a["file_duration_sec"] - map_a["segment_offset_sec"]
         attack_a, attack_c = beat_attacks(path_a, "tail", tail_sec), beat_attacks(path_c, "head", seconds)
         progress("Choosing the mix")
+        blocked: list[str] = []
         plan = plan_transition(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, music_a, music_c,
                                note=progress, stems_a=stems and stems["a"], stems_c=stems and stems["c"],
-                               allowed=allowed, with_plus=with_plus)
+                               allowed=allowed, with_plus=with_plus, blocked=blocked)
+        mixlog.record(plan, blocked=blocked, allowed=allowed is not None, **(made_for or {"source": "mix"}))
     else:
         plan = plan_mix(map_a, map_c, grid, vocals_a=vocals_a, vocals_c=vocals_c, dj_seconds=dj_seconds)
     return _absolutize_plan(plan, map_a["segment_offset_sec"]), stems
@@ -605,7 +618,9 @@ async def mix_tracks(
             if transition_only and user_plan is None and analysis is None and fragment_a_id and fragment_c_id:
                 get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, path_a, path_c, log_step)  # noqa: E731
             mix_plan, stems = await run_in_threadpool(_plan_for, path_a, path_c, analysis, user_plan, seconds, grid,
-                                                      transition_only, log_step, get_stems)
+                                                      transition_only, log_step, get_stems,
+                                                      made_for={"source": "mix", "song_a": fragment_a_id,
+                                                                "song_c": fragment_c_id, **_names(file_a, file_c)})
             logger.info("Mix [%s] planned at %.1fs: %s", ref, time.monotonic() - started, _plan_summary(mix_plan))
             if transition_only:
                 mix_plan["transition"] = _transition_info(mix_plan, a_offset_sec, c_offset_sec, keylock)
@@ -676,7 +691,9 @@ async def _run_mix_job(job: MixJob, job_id: str, tmp_a: str, tmp_c: str, tmp_b: 
             if use_strategies and user_plan is None and analysis is None and fragment_a_id and fragment_c_id:
                 get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, tmp_a, tmp_c, progress)  # noqa: E731
             job.plan, stems = await run_in_threadpool(_plan_for, tmp_a, tmp_c, analysis, user_plan, seconds, grid,
-                                                      use_strategies, progress, get_stems)
+                                                      use_strategies, progress, get_stems,
+                                                      made_for={"source": "mix", "song_a": fragment_a_id,
+                                                                "song_c": fragment_c_id, **job.names})
             if transition_only:
                 job.plan["transition"] = _transition_info(job.plan, a_offset_sec, c_offset_sec, keylock)
             await _emit(job, job_id, "Rendering the mix", "PROCESSING")
@@ -752,6 +769,7 @@ async def create_mix_job(
         raise
     job_id = uuid.uuid4().hex
     job = MixJob(format=format)
+    job.names = _names(file_a, file_c)
     _mix_jobs[job_id] = job
     task = asyncio.create_task(
         _run_mix_job(job, job_id, tmp_a, tmp_c, tmp_b, seconds, keylock, head_sec, tail_sec, format, grid,
@@ -827,7 +845,8 @@ def _live_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, f
     if strategies:
         get_stems = lambda: _stems_for(fragment_a_id, fragment_c_id, path_a, path_c, log)  # noqa: E731
     plan, stems = _plan_for(path_a, path_c, None, None, DEFAULT_MIX_SECONDS, DEFAULT_MIX_GRID, strategies, log,
-                            get_stems, with_plus=with_plus)
+                            get_stems, with_plus=with_plus, made_for={"source": "radio", "song_a": fragment_a_id,
+                                                      "song_c": fragment_c_id})
     log(f"planned: {_plan_summary(plan)}")
     return plan, stems
 
@@ -880,7 +899,8 @@ def _party_plan(path_a: str, path_c: str, strategies: bool, fragment_a_id: str, 
         return {"a": a, "c": c} if c else None
 
     plan, stems = _plan_for(path_a, path_c, None, None, DEFAULT_MIX_SECONDS, DEFAULT_MIX_GRID,
-                            strategies and dj_seconds is None, log, cached, dj_seconds=dj_seconds, allowed=allowed)
+                            strategies and dj_seconds is None, log, cached, dj_seconds=dj_seconds, allowed=allowed,
+                            made_for={"source": "radio_live", "song_a": fragment_a_id, "song_c": fragment_c_id})
     if dj_seconds is not None and plan["score"]["dj_vocal_overlap"] > 0:
         stems = cached()
     log(f"planned: {_plan_summary(plan)}")

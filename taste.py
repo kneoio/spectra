@@ -37,7 +37,13 @@ GENRE_FIT = {
     "tape_stop": [("Hip Hop---", 3.0), ("Drum n Bass", 3.0), ("Jungle", 3.0), ("Breakbeat", 2.0), ("Breaks", 2.0),
                   ("Dubstep", 2.0), ("Grime", 2.0), ("Electro", 1.5), ("Big Beat", 2.0), ("Funk", 1.5),
                   ("Reggaeton", 1.5), ("Classical---", -3.0), ("Ambient", -3.0), ("Easy Listening", -2.0),
-                  ("Folk", -2.0), ("Ballad", -3.0), ("Soundtrack", -2.0)],
+                  ("Folk", -2.0), ("Ballad", -3.0), ("Soundtrack", -2.0),
+                  ("Electronic---", 0.5)],
+    "cut": [("Hip Hop---", 3.0), ("Electronic---", 1.0), ("Drum n Bass", 2.0), ("Jungle", 2.0), ("Pop---", 1.0),
+            ("Classical---", -3.0), ("Ambient", -3.0), ("Ballad", -2.0), ("Soundtrack", -2.0)],
+    "backspin": [("Hip Hop---", 3.0), ("Reggae", 2.0), ("Dancehall", 2.0), ("Drum n Bass", 2.0), ("Funk", 1.5),
+                 ("Disco", 1.0), ("Electronic---", 0.5), ("Classical---", -3.0), ("Ambient", -3.0), ("Ballad", -3.0),
+                 ("Soundtrack", -2.0), ("Folk", -2.0)],
     "echo": [("Dub", 3.0), ("Reggae", 2.0), ("Dancehall", 2.0), ("House", 1.5), ("Techno", 1.5), ("Trance", 1.5),
              ("Minimal", 1.5), ("Downtempo", 1.5), ("Trip Hop", 2.0)],
     "reverb": [("Ambient", 3.0), ("Classical---", 3.0), ("Ballad", 2.0), ("Soundtrack", 2.0), ("Downtempo", 1.5),
@@ -52,6 +58,8 @@ GENRE_FIT = {
 }
 MOOD_FIT = {
     "tape_stop": {"party": 1.0, "aggressive": 1.0, "relaxed": -1.0, "sad": -1.0},
+    "cut": {"party": 1.0, "aggressive": 0.5, "relaxed": -0.5, "sad": -1.0},
+    "backspin": {"party": 1.0, "aggressive": 0.5, "relaxed": -1.0, "sad": -1.0},
     "echo": {"party": 0.5, "relaxed": 0.5},
     "reverb": {"relaxed": 1.0, "sad": 1.0, "party": -0.5, "aggressive": -0.5},
     "filter": {"party": 1.0},

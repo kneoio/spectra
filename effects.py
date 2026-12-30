@@ -135,6 +135,24 @@ def tape_stop(a: np.ndarray, sr: int, at: int, brake_sec: float) -> np.ndarray:
     return out
 
 
+BACKSPIN_SPEED = 4.0  # how fast the record is thrown back, times its own speed
+
+
+def backspin(a: np.ndarray, sr: int, at: int, spin_sec: float) -> np.ndarray:
+    """A from sample `at` back the way it came, thrown fast and coming to rest, as a
+    hand spins a record back."""
+    n = int(round(spin_sec * sr))
+    u = np.arange(n) / n
+    pos = at - sr * spin_sec * BACKSPIN_SPEED * (1 - (1 - u) ** 3) / 3
+    src = np.arange(len(a))
+    out = np.stack([np.interp(pos, src, a[:, ch]) for ch in range(a.shape[1])], axis=1)
+    edge = min(int(EDGE_SEC * sr), n)
+    out[:edge] *= np.linspace(0, 1, edge)[:, None]
+    fade = int(n * BRAKE_FADE_SHARE)
+    out[n - fade:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade)))[:, None]
+    return out
+
+
 def beat_roll(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
     """A from sample `at` for the length of the roll: per [beats, times] of its
     pattern, the first `beats` beats from `at` played `times` times, so the
@@ -263,6 +281,16 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
     if kind == "tape_stop":
         brake = tape_stop(a, sr, cut, effect["brake_sec"])[:total - cut]
         out[cut:cut + len(brake)] = brake
+        return out
+
+    if kind == "cut":
+        edge = min(int(EDGE_SEC * sr), cut)
+        out[cut - edge:cut] *= np.linspace(1, 0, edge)[:, None]
+        return out
+
+    if kind == "backspin":
+        spin = backspin(a, sr, cut, effect["spin_sec"])[:total - cut]
+        out[cut:cut + len(spin)] = spin
         return out
 
     if kind == "beat_roll":

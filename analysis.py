@@ -415,6 +415,16 @@ def beat_profile(seg: np.ndarray, sr: int, bpm: float, beats: np.ndarray) -> lis
     return [round(float(v), 4) for v in profile / max(profile.max(), 1e-12)]
 
 
+def _rhythm(seg: np.ndarray) -> tuple[float, np.ndarray, float]:
+    bpm, beats, confidence, _, _ = es.RhythmExtractor2013(method="multifeature")(seg)
+    return float(bpm), np.asarray(beats, dtype=float), float(confidence)
+
+
+def track_beats(seg: np.ndarray) -> tuple[float, np.ndarray]:
+    """(bpm, beat times) the beat tracker hears in seg (at SPECTRAL_MAP_SR)."""
+    return _rhythm(seg)[:2]
+
+
 def spectral_map(path: str, segment: str, seconds: float) -> dict:
     """Band-energy + rhythm time series for the given edge (head/tail) of a
     track, in the schema mixer.Track expects: per-frame band levels_db and
@@ -455,9 +465,9 @@ def spectral_map(path: str, segment: str, seconds: float) -> dict:
             levels_db[name].append(10 * np.log10(energy + 1e-12))
         chroma.append(hpcp(*peaks(spec)))
 
-    bpm, beats, beats_confidence, _, _ = es.RhythmExtractor2013(method="multifeature")(seg)
+    bpm, beats, beats_confidence = _rhythm(seg)
 
-    bpm, beats, grid_focus, grid_trusted = fit_grid(seg, sr, float(bpm), np.asarray(beats, dtype=float))
+    bpm, beats, grid_focus, grid_trusted = fit_grid(seg, sr, bpm, beats)
 
     low_onsets = _low_onsets(seg, sr)
 

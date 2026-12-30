@@ -39,7 +39,7 @@ STUTTER_OPEN = 0.55
 EDGE_SEC = 0.005
 
 BLENDS = ("beat_match", "stem_blend", "extended_stem_blend", "tempo_ramp")
-DROPS = ("tape_stop", "beat_roll", "noise_riser", "chop_drop")
+DROPS = ("tape_stop", "beat_roll", "noise_riser", "chop_drop", "cut", "backspin")
 HOLDS = ("kick_hold", "bass_hold", "snare_hold", "pad_hold", "pad_blend")
 LAYERS = {
     **{s: ("sweep_out",) for s in BLENDS + HOLDS},

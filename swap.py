@@ -34,8 +34,10 @@ MIN_A_BEFORE_SEC = 30.0
 MIN_HITS = 12
 HIT_NEAR_SEC = 0.04
 FIT_SEC = 0.012
-# A ends on the run and C starts with it: this many beats from the song's edge.
-EDGE_BEATS = 16
+# A ends on the run and C starts with it: this many beats from the song's edge. A's
+# may stop earlier, its outro then being left out; C's start is not skipped further.
+A_EDGE_BEATS = 32
+C_EDGE_BEATS = 17
 # C's voice and melodies ride on A's part for this many beats.
 OVER_BEATS = (16, 8)
 SAMPLE_BEATS = 4
@@ -257,7 +259,7 @@ def _before_fade(stems, first: float, step: float, k: int) -> int:
 
 
 def plan(a: Track, c: Track, stems_a, stems_c, offset_a: float, allowed, note,
-         key_strength: float = 0.0) -> dict | None:
+         key_strength: float = 0.0, why: list[str] | None = None) -> dict | None:
     """A kick swap where A ends on a kick and C starts with one, else a bass swap
     where A ends on a simple bassline; None where neither fits. key_strength is
     how surely the less sure of the two keys was heard."""
@@ -265,41 +267,46 @@ def plan(a: Track, c: Track, stems_a, stems_c, offset_a: float, allowed, note,
         if part == "bass" and key_strength < BASS_KEY_STRENGTH:
             continue
         if allows_either(allowed, strategy):
-            made = _plan(part, strategy, a, c, stems_a, stems_c, offset_a, note)
+            made = _plan(part, strategy, a, c, stems_a, stems_c, offset_a, note, why)
             if made:
                 return made
     return None
 
 
-def _plan(part: str, strategy: Strategy, a: Track, c: Track, stems_a, stems_c, offset_a: float, note) -> dict | None:
+def _plan(part: str, strategy: Strategy, a: Track, c: Track, stems_a, stems_c, offset_a: float, note,
+          why: list[str] | None = None) -> dict | None:
+    def no(reason: str) -> None:
+        if why is not None:
+            why.append(f"{part} swap: {reason}")
+
     if not near_enough(a.bpm, c.bpm):
-        return None
+        return no("tempos too far apart")
     # A's last run of hits, reaching the end of the song: its kick's, or, for a
     # bassline without one, the bass notes'.
     end_a = min(_content_bounds(a)[1] + offset_a, stems_a.end_sec)
     hit_by = ("kick",) if part == "kick" else ("kick", "bass")
     for a_part in hit_by:
         found = _grids(stems_a, stems_a.start_sec, stems_a.end_sec - stems_a.start_sec, a.bpm, a_part)
-        if found and end_a - (found[-1][0] + (found[-1][2] - 1) * found[-1][1]) <= EDGE_BEATS * found[-1][1]:
+        if found and end_a - (found[-1][0] + (found[-1][2] - 1) * found[-1][1]) <= A_EDGE_BEATS * found[-1][1]:
             break
     else:
-        return None
+        return no(f"A has no steady {part} near its end")
     first_a, pa, beats_a = found[-1]
     last = beats_a - 1
     # C's first run, from its start.
     c_start = max(_content_bounds(c)[0], 0.0)
     for c_part in hit_by:
-        found = [g for g in _grids(stems_c, 0.0, stems_c.end_sec, c.bpm, c_part) if g[0] - c_start <= EDGE_BEATS * g[1]]
+        found = [g for g in _grids(stems_c, 0.0, stems_c.end_sec, c.bpm, c_part) if g[0] - c_start <= C_EDGE_BEATS * g[1]]
         if found:
             break
     if not found:
-        return None
+        return no(f"C has no steady {part} at its start")
     first_c, pc, beats_c = found[0]
 
     to = pa / pc
     ramp_beats = glide_beats(to)
     if ramp_beats is None:
-        return None
+        return no("tempos too far apart")
     # A lands on a downbeat with some of the run still to come, the part's last bars behind it.
     k_a = _on_downbeat(a, first_a, pa, last - BEATS_PER_BAR, offset_a, -1)
     if k_a < SAMPLE_BEATS:
@@ -308,7 +315,7 @@ def _plan(part: str, strategy: Strategy, a: Track, c: Track, stems_a, stems_c, o
     land = first_a + k_a * pa
     s = land - max(ramp_beats, BEATS_PER_BAR) * pa
     if k_a < SAMPLE_BEATS or land - SAMPLE_BEATS * pa < stems_a.start_sec or s < MIN_A_BEFORE_SEC:
-        return None
+        return no("no room in A")
     k_c = _on_downbeat(c, first_c, pc, 0, 0.0, 1)
     while first_c + k_c * pc < 0:
         k_c += BEATS_PER_BAR
@@ -316,12 +323,12 @@ def _plan(part: str, strategy: Strategy, a: Track, c: Track, stems_a, stems_c, o
     over = next((n for n in OVER_BEATS if k_c + n + BEATS_PER_BAR <= beats_c
                  and c_in + (n + BEATS_PER_BAR) * pc <= min(stems_c.end_sec, c.duration - C_END_MARGIN_SEC)), None)
     if over is None:
-        return None
+        return no("C's run is too short")
     if part == "bass":
         notes = simple_bass(stems_a, land - 2 * BEATS_PER_BAR * pa, pa, 2 * BEATS_PER_BAR)
         if (not notes or not _fits_key(notes, a, c)
                 or not _bass_heard(stems_c, c_in + over * pc, 2 * BEATS_PER_BAR * pc)):
-            return None
+            return no("bassline not simple enough, or keys clash")
 
     ramp = {"from_sec": round(s - offset_a, 4), "length_sec": round(land - s, 4), "rate": round(to, 6), "fine": True}
     arrive = float(ramp_time(land, s, land - s, to)) if ramp_beats else land

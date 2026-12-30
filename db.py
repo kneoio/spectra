@@ -258,3 +258,10 @@ def _analysis_summary(add_info) -> dict | None:
         "top_genres": [{"genre": add_info["top_genres"][0]["genre"]}],
         "moods": add_info["moods"],
     }
+
+
+def insert_mix_log(values: dict) -> None:
+    """A row of mixpla__mix_log (see mixlog.py)."""
+    columns = ", ".join(values)
+    _execute(f"INSERT INTO mixpla__mix_log ({columns}) VALUES ({', '.join(['%s'] * len(values))})",
+             tuple(values.values()))

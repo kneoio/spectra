@@ -94,6 +94,8 @@ class Strategy(StrEnum):
     CHOP_DROP = "chop_drop"  # A chopped ever faster and higher, then C
     KICK_SWAP = "kick_swap"  # A's kick stays under C, then C's takes over (swap.py)
     BASS_SWAP = "bass_swap"  # the same with a simple bassline
+    CUT = "cut"  # A stops on the bar line and C is there
+    BACKSPIN = "backspin"  # A is spun back like a record, then C
     # The same mixes with one more, more radical layer (plus.py).
     BEAT_MATCH_PLUS = "beat_match_plus"
     STEM_BLEND_PLUS = "stem_blend_plus"
@@ -130,7 +132,8 @@ MIX_TYPES = (*(s.value for s in Strategy), DJ_BRIDGE, DJ_OVER_MUSIC)
 
 # The mixes that do not need the two songs' beats to be known for sure.
 OFF_BEAT = (Strategy.CROSSFADE, Strategy.DJ_BLEND, Strategy.PAD_HOLD, Strategy.PAD_BLEND, Strategy.REVERB_OUT,
-            Strategy.BIG_REVERB_OUT, Strategy.FILTER_SWEEP, Strategy.TAPE_STOP, Strategy.NOISE_RISER)
+            Strategy.BIG_REVERB_OUT, Strategy.FILTER_SWEEP, Strategy.TAPE_STOP, Strategy.NOISE_RISER,
+            Strategy.BACKSPIN)
 OFF_BEAT_TYPES = frozenset((*OFF_BEAT, *(f"{s}_plus" for s in OFF_BEAT), DJ_BRIDGE, DJ_OVER_MUSIC))
 
 
@@ -182,6 +185,8 @@ class Track:
         # Whether the beats sit on the song's hits (analysis.fit_grid). Without
         # that, nothing is mixed to the beat.
         self.trusted = bool(m.get("grid_trusted", True))
+        # The same, kept where the pair's beats are later not mixed on each other.
+        self.own_beat = self.trusted
         profile = m.get("beat_profile")
         self.profile = None if profile is None else np.asarray(profile, dtype=float)
         self.duration = float(m.get("file_duration_sec", self.times[-1]))

@@ -37,6 +37,7 @@ from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, 
 from render import RENDER_SR, STEMS
 import plus
 import swap
+import drumgrid
 from taste import Taste
 
 # In a transition C must not be heard slowing down after the mix, so it may be
@@ -105,13 +106,21 @@ BIG_C_OPENS = 0.7
 ENDINGS = {
     "reverb": (2.0, 0.0, False),
     "echo": (1.0, 2.0, True),
-    "filter": (0.0, 1.0, False),
-    "tape_stop": (0.2, 1.0, False),
+    "filter": (0.0, 0.5, False),
+    "tape_stop": (0.6, 1.6, False),
+    "cut": (0.2, 1.4, True),
+    "backspin": (0.6, 1.6, False),
     "beat_roll": (0.2, 1.0, True),
-    "riser": (0.8, 1.2, False),
+    "riser": (0.4, 0.5, False),
     "chop": (0.5, 1.5, True),
 }
-DROPS = ("tape_stop", "beat_roll", "riser", "chop")
+DROPS = ("tape_stop", "beat_roll", "riser", "chop", "cut", "backspin")
+# A cut needs a hit of C this near its first beat, and C loud from there: at most
+# this far below what its head mostly is.
+CUT_HIT_SEC = 0.08
+CUT_C_BELOW_DB = 5.0
+# A backspin lasts one of these numbers of beats.
+BACKSPIN_BEATS = [1, 2]
 DROP_CLASH = 2.0
 # Drops: C's pickup before its first downbeat may play under A's last this many
 # beats; C's drums must start within a bar of it; the clip goes on this many beats into C.
@@ -167,11 +176,12 @@ EXTEND_ENVELOPE_STEPS = 4
 # Names of the endings in the notes of plan_transition.
 ENDING_NAMES = {"reverb": "Reverb", "echo": "Echo", "filter": "Filter Sweep", "tape_stop": "Tape Stop",
                 "beat_roll": "Beat Roll", "riser": "Noise Riser",
-                "chop": "Chop Drop"}
+                "chop": "Chop Drop", "cut": "Cut", "backspin": "Backspin"}
 ENDING_STRATEGIES = {"reverb": (Strategy.REVERB_OUT, Strategy.BIG_REVERB_OUT),
                      "echo": (Strategy.ECHO_OUT, Strategy.BIG_ECHO_OUT), "filter": (Strategy.FILTER_SWEEP,),
                      "tape_stop": (Strategy.TAPE_STOP,), "beat_roll": (Strategy.BEAT_ROLL,),
-                     "riser": (Strategy.NOISE_RISER,), "chop": (Strategy.CHOP_DROP,)}
+                     "riser": (Strategy.NOISE_RISER,), "chop": (Strategy.CHOP_DROP,),
+                     "cut": (Strategy.CUT,), "backspin": (Strategy.BACKSPIN,)}
 # Noise riser: this many beats of rising noise (the drastic one longer), this
 # loud against A at its peak.
 RISER_BEATS = 8
@@ -202,7 +212,8 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
                     vocals_a: list[dict] | None = None, vocals_c: list[dict] | None = None,
                     music_a: dict | None = None, music_c: dict | None = None,
                     note: Callable[[str], None] | None = None, stems_a=None, stems_c=None,
-                    allowed: frozenset[str] | None = None, with_plus: bool = True) -> dict:
+                    allowed: frozenset[str] | None = None, with_plus: bool = True,
+                    blocked: list[str] | None = None) -> dict:
     """The plan for a transition clip: a special strategy where the songs allow
     one, else plan_mix. A held A plays past its own audio (see a.hold). vocals_a
     and vocals_c (analysis.vocal_segments) keep the voices from meeting; music_a
@@ -211,7 +222,7 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
     stems of A's tail and C's head (stems.EdgeStems), where known. With
     `allowed`, only those strategies; NoFit if none of them fits. Without
     with_plus (a clip the DJ speaks over) never a plus version, mashup or chop
-    drop."""
+    drop. Why no kick swap or stem blend was planned is added to `blocked`."""
     tell = note or (lambda text: None)
     reasons: list[str] = []
 
@@ -220,9 +231,17 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
         tell(text)
 
     if not with_plus:  # nor a voice or a chopped beat under the DJ
-        allowed = frozenset(MIX_TYPES if allowed is None else allowed) - {Strategy.MASHUP, Strategy.CHOP_DROP}
+        allowed = frozenset(MIX_TYPES if allowed is None else allowed) - {Strategy.MASHUP, Strategy.CHOP_DROP, Strategy.CUT, Strategy.BACKSPIN}
     taste = Taste(music_a, music_c)
-    plan = _choose(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c, allowed)
+    # Where the whole mix does not show a beat for certain, the drums may.
+    if (stems_a is not None and stems_c is not None
+            and not (map_a.get("grid_trusted", True) and map_c.get("grid_trusted", True))):
+        drummed = drumgrid.patched(map_a, map_c, stems_a, stems_c)
+        if drummed:
+            map_a, map_c = drummed
+            note("The beat is taken from the drums")
+    plan = _choose(map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c, allowed,
+                   blocked)
     # The AI decided only where its view of the music changed the choice: the
     # same songs planned by the rules alone (neutral weights, the same draws)
     # would have come out otherwise.
@@ -255,13 +274,14 @@ def plan_transition(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, gr
 
 def _choose(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str, vocals_a, vocals_c,
             taste: Taste, note: Callable[[str], None], stems_a, stems_c,
-            allowed: frozenset[str] | None = None) -> dict:
+            allowed: frozenset[str] | None = None, blocked: list[str] | None = None) -> dict:
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
+    blocked = [] if blocked is None else blocked
     offset_a = float(map_a.get("segment_offset_sec", 0.0))
     # A kick or bassline handed over comes first. It finds its beats in the stems themselves.
     if stems_a is not None and stems_c is not None:
         swapped = swap.plan(a, c, stems_a, stems_c, offset_a, allowed, note,
-                            min(float(map_a.get("key_strength", 0)), float(map_c.get("key_strength", 0))))
+                            min(float(map_a.get("key_strength", 0)), float(map_c.get("key_strength", 0))), blocked)
         if swapped:
             return swapped
     together = a.trusted and c.trusted
@@ -271,11 +291,17 @@ def _choose(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str,
         note("The beat of these songs is not certain enough to mix to")
         a.trusted = c.trusted = False
         map_a, map_c = map_a | {"grid_trusted": False}, map_c | {"grid_trusted": False}
-        allowed = OFF_BEAT_TYPES if allowed is None else allowed & OFF_BEAT_TYPES
+        # A cut needs only A's own beat: C starts after it.
+        off_beat = OFF_BEAT_TYPES | ({Strategy.CUT} if a.own_beat else set())
+        allowed = off_beat if allowed is None else allowed & off_beat
     plan = None
-    if stems_a is not None and stems_c is not None:
+    if stems_a is None or stems_c is None:
+        blocked.append("kick swap and stem blend: no stems")
+    else:
         plan = _stem_blend_plan(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste, note, stems_a, stems_c,
                                 float(map_a.get("segment_offset_sec", 0.0)), allowed)
+    if plan is None and stems_a is not None and stems_c is not None:
+        blocked.append("stem blend: " + _no_stem_blend(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste))
     return plan or _transition(a, c, map_a, map_c, attack_a, attack_c, grid, vocals_a, vocals_c, taste, note,
                                allowed)
 
@@ -349,6 +375,17 @@ def _stem_blend_match(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, v
                 and plan["overlap_beats"] >= 2 * BEATS_PER_BAR):
             return plan
     return None
+
+
+def _no_stem_blend(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vocals_a, vocals_c, taste: Taste) -> str:
+    """Why there is no stem blend, in a few words."""
+    if not (a.trusted and c.trusted):
+        return "beat not certain"
+    if not tempo_rate(a.bpm, c.bpm, MAX_TRANSITION_SPEEDUP)[1]:
+        return "tempos too far apart"
+    if _stem_blend_match(a, c, map_a, map_c, grid, vocals_a, vocals_c, taste) is None:
+        return "no clean long blend"
+    return "not allowed, or not enough of the songs' stems"
 
 
 def _stem_blend_plan(a: Track, c: Track, map_a: dict, map_c: dict, grid: str, vocals_a, vocals_c, taste: Taste,
@@ -962,6 +999,8 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
 
     weights = {}
     for kind, (soft_weight, drummy_weight, needs_steady) in ENDINGS.items():
+        if kind == "cut" and not a.own_beat:  # off A's beat it sounds like a fault
+            continue
         weight = soft_weight if soft else drummy_weight
         if (weight > 0 and (steady or not needs_steady)
                 and any(allows_either(allowed, name) for name in ENDING_STRATEGIES[kind])):
@@ -987,6 +1026,10 @@ def _effect_plan(a: Track, c: Track, taste: Taste, note: Callable[[str], None] =
             plan = _beat_roll_plan(a, c, cut, c_in, beat, drastic)
         elif kind == "chop":
             plan = _chop_plan(a, c, cut, c_in, beat)
+        elif kind == "cut":
+            plan = _cut_plan(a, c, cut, c_in, beat)
+        elif kind == "backspin":
+            plan = _backspin_plan(a, c, cut, c_in, beat)
         else:
             plan = _riser_plan(a, c, cut, c_in, beat, drastic)
         if plan:
@@ -1101,6 +1144,26 @@ def _tape_stop_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) ->
     brake = _vary(_variation(a, c, "tape_stop"), TAPE_STOP_BEATS) * beat
     effect = {"kind": "tape_stop", "brake_sec": round(brake, 4), "drastic": False, "tamed": False, "width": 0.0}
     return _drop_plan(Strategy.TAPE_STOP, a, c, cut, c_in, beat, brake, EFFECT_LEAD_BEATS * beat, effect)
+
+
+def _cut_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> dict | None:
+    """A plays up to the bar line and C is there: nothing in between. A ends only
+    as much before it as C has of a pickup."""
+    hit = _first_hit(c, c_in)
+    if hit is None or not np.any(np.abs(c.low_onsets - hit) <= CUT_HIT_SEC):  # C must start with a clear hit
+        return None
+    if c.mean_rms_db(hit, hit + 4 * 60 / c.bpm) < c.mean_rms_db(hit, float(c.times[-1])) - CUT_C_BELOW_DB:
+        return None
+    run = float(np.clip(hit - c_in, 0.02, DROP_PICKUP_BEATS * beat))
+    effect = {"kind": "cut", "drastic": False, "tamed": False, "width": 0.0}
+    return _drop_plan(Strategy.CUT, a, c, cut, c_in, beat, run, EFFECT_LEAD_BEATS * beat, effect)
+
+
+def _backspin_plan(a: Track, c: Track, cut: float, c_in: float, beat: float) -> dict | None:
+    """A is spun back like a record and C drops in where A's next bar would have begun."""
+    spin = _vary(_variation(a, c, "backspin"), BACKSPIN_BEATS) * beat
+    effect = {"kind": "backspin", "spin_sec": round(spin, 4), "drastic": False, "tamed": False, "width": 0.0}
+    return _drop_plan(Strategy.BACKSPIN, a, c, cut, c_in, beat, spin, EFFECT_LEAD_BEATS * beat, effect)
 
 
 def _beat_roll_plan(a: Track, c: Track, cut: float, c_in: float, beat: float, drastic: bool) -> dict | None:
