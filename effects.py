@@ -230,6 +230,27 @@ def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str, resonance: fl
 FILTER_RESONANCE = 2.5
 
 
+# The filter sweep ending also throws what is above PAN_FROM_HZ from side to side, once there
+# and back every PAN_BEATS; the kick and bass stay in the middle. It grows from nothing to
+# PAN_DEPTH at PAN_FULL_AT of the way to the cut, before A's mids have faded.
+PAN_FROM_HZ = 250.0
+PAN_BEATS, PAN_DEPTH = 2.0, 0.8
+PAN_FULL_AT = 0.6
+
+
+def auto_pan(x: np.ndarray, sr: int, beat: float, beats: float, depth: float) -> np.ndarray:
+    """x with its mids and highs swinging left and right in time, starting from the middle.
+    Only the difference of the sides is added to: in mono it is as before, bar the level
+    taken off at the far ends of the swing so that it gets no louder."""
+    low = signal.sosfiltfilt(signal.butter(4, PAN_FROM_HZ, "low", fs=sr, output="sos"), x, axis=0)
+    high = x - low
+    n = len(x)
+    swing = np.clip(np.linspace(0, 1 / PAN_FULL_AT, n), 0, 1) * depth * np.sin(2 * np.pi * np.arange(n) / sr / (beats * beat))
+    moved = high.mean(axis=1) * swing
+    out = high + np.stack([moved, -moved], axis=1)
+    return low + out * ((1 + swing ** 2) ** -0.25)[:, None]
+
+
 def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop_sec: float) -> np.ndarray:
     """A up to stop_sec with its effect: after cut_sec only the effect is left."""
     total = int(round(stop_sec * sr))
@@ -269,6 +290,8 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
         out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** SWEEP_EASE, "high",
                                effect.get("ring", FILTER_RESONANCE))
         out[start:cut] = widen(out[start:cut], sr, np.linspace(0, effect["width"], n))
+        out[start:cut] = auto_pan(out[start:cut], sr, effect["beat_sec"], effect.get("pan_beats", PAN_BEATS),
+                                  effect.get("pan_depth", PAN_DEPTH))
         return out
 
     n = cut - start

@@ -1155,5 +1155,5 @@ def _filter_plan(a: Track, c: Track, cut: float, c_in: float, beat: float,
         "high": two_fades(kf, (length * 0.6, length), (length * 0.4, length) if late else (0, beat * 2), length),
     }
     effect = {"kind": "filter", "cut_sec": round(cut, 4), "open_sec": round(length * 0.7, 3), "drastic": False,
-              "width": round(_vary(rng, WIDTH), 3)}
+              "beat_sec": round(beat, 6), "width": round(_vary(rng, WIDTH), 3)}
     return _special_plan(Strategy.FILTER_SWEEP, a, c, a_in, c_in, length, beats, {"effect": effect}, bands)

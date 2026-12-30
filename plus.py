@@ -20,6 +20,8 @@ TAIL_SWEEP_TO = 0.95
 RESONANCE = 5.0
 # The sweep is at its strongest this far to the drop, so it is heard before A is gone.
 SWEEP_FULL_AT = 0.75
+# Filter Sweep Plus swings from side to side twice as fast, and all the way.
+PAN_PLUS_BEATS, PAN_PLUS_DEPTH = 1.0, 1.0
 RISER_LEVEL = 0.7
 RISER_BEATS = 16
 # The sweep of a blend or hold without plus: A's low end goes once C's bass is in.
@@ -109,7 +111,7 @@ def choose(plan: dict) -> dict:
             ring["feedback"] = round(min(ring["feedback"] + 0.03, 0.95), 3)
         plan = plan | {"a": a | {"effect": ring}}
     if base == "filter_sweep":  # the plus sweep does the ringing: two of them on top of each other boomed
-        plan = plan | {"a": plan["a"] | {"effect": plan["a"]["effect"] | {"ring": 0.0}}}
+        plan = plan | {"a": plan["a"] | {"effect": plan["a"]["effect"] | {"ring": 0.0, "pan_beats": PAN_PLUS_BEATS, "pan_depth": PAN_PLUS_DEPTH}}}
     return plan | {"strategy": name, "strategy_name": Strategy(name).label,
                    "plus": {"layers": layers, "drop_sec": round(float(peak), 4),
                             "end_sec": round(float(min(end, length)), 4), "beat_sec": round(float(beat), 6)}}
