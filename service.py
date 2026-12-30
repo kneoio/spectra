@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 
 from chain import HEAD_SEC, TAIL_SEC, render_chain
 from dj import plan_stretch
-from mixer import GRID_SOURCES, camelot, plan_mix
+from mixer import GRID_SOURCES, Strategy, allows_either, camelot, plan_mix
 from render import BANDS, OUTPUT_FORMATS, render as render_mix, render_broadcast, transition_bounds
 import stems as stem_store
 from strategies import may_stem_blend, plan_transition
+import swap
 from taste import Taste
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -480,7 +481,9 @@ def _plan_for(path_a: str, path_c: str, analysis: MixAnalysis | None, plan: dict
         music_a, music_c = heard_a["music"], heard_c["music"]
     stems = None
     if use_strategies and get_stems:
-        if may_stem_blend(map_a, map_c, grid, vocals_a, vocals_c, music_a, music_c):
+        swaps = (allows_either(allowed, Strategy.KICK_SWAP) or allows_either(allowed, Strategy.BASS_SWAP))
+        if (swaps and swap.near_enough(map_a["bpm"], map_c["bpm"])
+                or may_stem_blend(map_a, map_c, grid, vocals_a, vocals_c, music_a, music_c)):
             progress("A stem blend may fit: getting the songs' stems")
             stems = get_stems()
         else:

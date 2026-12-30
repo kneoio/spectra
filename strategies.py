@@ -36,6 +36,7 @@ from mixer import (BAND_GROUPS, BEATS_PER_BAR, C_END_MARGIN_SEC, C_ENTRY_BEATS, 
                    vocal_share)
 from render import RENDER_SR, STEMS
 import plus
+import swap
 from taste import Taste
 
 # In a transition C must not be heard slowing down after the mix, so it may be
@@ -256,6 +257,13 @@ def _choose(map_a: dict, map_c: dict, attack_a: dict, attack_c: dict, grid: str,
             taste: Taste, note: Callable[[str], None], stems_a, stems_c,
             allowed: frozenset[str] | None = None) -> dict:
     a, c = Track(map_a, vocals_a), Track(map_c, vocals_c)
+    offset_a = float(map_a.get("segment_offset_sec", 0.0))
+    # A kick or bassline handed over comes first. It finds its beats in the stems themselves.
+    if stems_a is not None and stems_c is not None:
+        swapped = swap.plan(a, c, stems_a, stems_c, offset_a, allowed, note,
+                            min(float(map_a.get("key_strength", 0)), float(map_c.get("key_strength", 0))))
+        if swapped:
+            return swapped
     together = a.trusted and c.trusted
     if together and tempo_rate(a.bpm, c.bpm, MAX_TRANSITION_SPEEDUP)[1]:
         together = abs(beat_lag(a, c)) <= MAX_BEAT_LAG_SEC

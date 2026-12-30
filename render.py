@@ -22,6 +22,7 @@ from scipy import ndimage, signal
 from dsp import HIGH_CUTOFF_HZ, LOW_CUTOFF_HZ, RATE_EPSILON, fit_length, lr_lowpass, pad_or_trim, ramp_time, rms
 from effects import end_with_effect, reverb_send, sweep
 from holds import held_a
+import swap
 import plus
 
 FFMPEG_PATH = os.environ.get("FFMPEG_PATH", "ffmpeg")
@@ -230,7 +231,11 @@ def ramped_a(a_audio: np.ndarray, sr: int, ramp: dict, stop_sec: float, keylock:
     keep = np.concatenate([[True], np.diff(at_in) > 0])
     at_in, at_out = at_in[keep], at_out[keep]
     if keylock:
-        warped = fit_length(pyrb.timemap_stretch(source, sr, list(zip(at_in.tolist(), at_out.tolist()))), at_out[-1])
+        # "fine" is rubberband's R3 engine, which keeps the hits in place through a long
+        # slow-down. pyrubberband gives every option a value: -q again fills that.
+        fine = {"rbargs": {"--fine": "-q"}} if ramp.get("fine") else {}
+        warped = fit_length(pyrb.timemap_stretch(source, sr, list(zip(at_in.tolist(), at_out.tolist())), **fine),
+                            at_out[-1])
     else:
         pos = np.interp(np.arange(at_out[-1]), at_out, at_in)
         warped = np.stack([np.interp(pos, np.arange(len(source)), source[:, ch]) for ch in range(source.shape[1])], axis=1)
@@ -314,6 +319,8 @@ def _throw(a: np.ndarray, parts: dict[str, np.ndarray], throw: dict, sr: int) ->
 
 def _stem_plan(plan: dict, stems: dict | None) -> bool:
     """The plan crossfades stems and they are all there, covering its overlap."""
+    if plan.get("swap"):
+        return bool(stems and stems.get("a") and stems.get("c")) and swap.covers(plan, stems["a"], stems["c"])
     if not plan.get("stem_automation") or not stems or not stems.get("a") or not stems.get("c"):
         return False
     a, c = plan["a"], plan["c"]
@@ -377,11 +384,19 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
     automation = plan["automation"]
     use_stems = _stem_plan(plan, stems)
 
-    a_audio = build_a_output(load_audio(path_a, sr), sr, plan, keylock)
+    a_file = load_audio(path_a, sr)
+    if use_stems and plan.get("swap"):
+        a_file = swap.a_source(a_file, plan, stems["a"])
+    a_audio = build_a_output(a_file, sr, plan, keylock)
     if stems and "dj_start_sec" in plan:
         _instrumental_window(a_audio, stems["a"], plan["a"]["mix_start_sec"] + plan["dj_start_sec"],
                              plan["dj_duration_sec"])
-    if use_stems:
+    if use_stems and plan.get("swap"):
+        a_mixed = a_audio.copy()
+        i0 = int(round((plan["a"]["mix_start_sec"] + plan["c"]["delay_sec"]) * sr))
+        part = swap.held(plan, stems["a"])[:len(a_mixed) - i0]
+        a_mixed[i0:i0 + len(part)] += part
+    elif use_stems:
         i0 = int(round(plan["a"]["mix_start_sec"] * sr))
         n = len(a_audio) - i0
         start, loop = plan["a"]["mix_start_sec"], plan["a"].get("loop")
@@ -408,7 +423,9 @@ def mix_audio(plan: dict, path_a: str, path_c: str, keylock: bool = True,
         _instrumental_window(c_audio, stems["c"], plan["c"]["start_from_sec"] + plan["dj_start_sec"] * rate,
                              plan["dj_duration_sec"] * rate)
     c_out = build_c_output(c_audio, sr, plan, keylock)
-    if use_stems:
+    if use_stems and plan.get("swap"):
+        swap.mix_c(c_out, plan, stems["c"])
+    elif use_stems:
         n = min(int(round((plan["a"]["stop_sec"] - plan["a"]["mix_start_sec"]) * sr)), len(c_out))
         parts = _c_stems(stems["c"], sr, plan, keylock, n)
         c_out[:n] = _from_stems(c_out[:n], parts, plan["stem_automation"]["c"], sr, join_at_end=True)

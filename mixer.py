@@ -92,6 +92,8 @@ class Strategy(StrEnum):
     TEMPO_RAMP = "tempo_ramp"
     MASHUP = "mashup"  # A's voice alone over C's beat, then C drops in whole
     CHOP_DROP = "chop_drop"  # A chopped ever faster and higher, then C
+    KICK_SWAP = "kick_swap"  # A's kick stays under C, then C's takes over (swap.py)
+    BASS_SWAP = "bass_swap"  # the same with a simple bassline
     # The same mixes with one more, more radical layer (plus.py).
     BEAT_MATCH_PLUS = "beat_match_plus"
     STEM_BLEND_PLUS = "stem_blend_plus"
@@ -112,6 +114,8 @@ class Strategy(StrEnum):
     NOISE_RISER_PLUS = "noise_riser_plus"
     MASHUP_PLUS = "mashup_plus"
     CHOP_DROP_PLUS = "chop_drop_plus"
+    KICK_SWAP_PLUS = "kick_swap_plus"
+    BASS_SWAP_PLUS = "bass_swap_plus"
 
     @property
     def label(self) -> str:

@@ -45,6 +45,8 @@ LAYERS = {
     "beat_roll": ("riser", "tail_sweep"),
     "noise_riser": ("roll",),
     "mashup": ("riser",),
+    "kick_swap": ("riser",),
+    "bass_swap": ("riser",),
     "chop_drop": ("bigger",),
 }
 
@@ -70,7 +72,9 @@ def choose(plan: dict) -> dict:
     base = plan["strategy"]
     a, c = plan["a"], plan["c"]
     length = a["stop_sec"] - a["mix_start_sec"]
-    if a.get("ramp"):
+    if plan.get("swap"):
+        beat = plan["swap"]["beat_sec"]
+    elif a.get("ramp"):
         beat = 60 / (a["bpm"] * a["ramp"]["rate"])
     else:
         beat = length / max(plan["overlap_beats"], 1)
