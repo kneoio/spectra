@@ -9,7 +9,7 @@ before the clip goes back to C's own file, so the clip still joins both songs.""
 
 import numpy as np
 
-from effects import beat_roll, riser, sweep
+from effects import SWEEP_EASE, beat_roll, riser, sweep
 from mixer import BEATS_PER_BAR, Strategy, Track, allows, plus_name
 
 # A's low end goes once C's bass is in: the first time the plan has it this far.
@@ -18,6 +18,8 @@ BASS_IN_DB = -3.0
 SWEEP_TO = 0.95
 TAIL_SWEEP_TO = 0.95
 RESONANCE = 5.0
+# The sweep is at its strongest this far to the drop, so it is heard before A is gone.
+SWEEP_FULL_AT = 0.75
 RISER_LEVEL = 0.7
 RISER_BEATS = 16
 # The sweep of a blend or hold without plus: A's low end goes once C's bass is in.
@@ -106,6 +108,8 @@ def choose(plan: dict) -> dict:
         else:
             ring["feedback"] = round(min(ring["feedback"] + 0.03, 0.95), 3)
         plan = plan | {"a": a | {"effect": ring}}
+    if base == "filter_sweep":  # the plus sweep does the ringing: two of them on top of each other boomed
+        plan = plan | {"a": plan["a"] | {"effect": plan["a"]["effect"] | {"ring": 0.0}}}
     return plan | {"strategy": name, "strategy_name": Strategy(name).label,
                    "plus": {"layers": layers, "drop_sec": round(float(peak), 4),
                             "end_sec": round(float(min(end, length)), 4), "beat_sec": round(float(beat), 6)}}
@@ -153,7 +157,7 @@ def apply(a: np.ndarray, c: np.ndarray, sr: int, plan: dict) -> tuple[np.ndarray
     if "sweep" in layers and drop > start:
         # Rising to the drop, then held there while A fades on its own curves.
         position = np.full(stop - start, SWEEP_TO)
-        position[:drop - start] = np.linspace(0, 1, drop - start) ** 0.8 * SWEEP_TO
+        position[:drop - start] = np.clip(np.linspace(0, 1 / SWEEP_FULL_AT, drop - start), 0, 1) ** SWEEP_EASE * SWEEP_TO
         a[start:] = sweep(a[start:], sr, position, "high", RESONANCE)
     if "tail_sweep" in layers:
         position = np.linspace(0, 1, stop - start) * TAIL_SWEEP_TO

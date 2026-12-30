@@ -9,6 +9,9 @@ from dsp import highpass, lowpass, pad_or_trim, rms
 EDGE_SEC = 0.008
 WIDE_CROSSOVER_HZ = 250.0
 SWEEP_CUTOFFS_HZ = np.geomspace(60.0, 6000.0, 9)
+RING_FROM_HZ, RING_FULL_HZ = 250.0, 900.0
+# A filter that takes a song away comes in gently: its progress to this power.
+SWEEP_EASE = 1.4
 REVERB_PREDELAY_SEC = 0.02
 REVERB_SEED = 7
 REVERB_SEND_CURVE = 2.0
@@ -204,7 +207,8 @@ def riser(a: np.ndarray, sr: int, at: int, effect: dict) -> np.ndarray:
 def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str, resonance: float = 0.0) -> np.ndarray:
     """Moving filter: position 0 is the untouched sound, 1 the strongest filter
     (highpass: bass gone up to 6 kHz; lowpass: only the bottom left). With
-    resonance the filter rings at its cutoff, this much on top."""
+    resonance the filter rings at its cutoff, this much on top: nothing at the
+    low cutoffs, where a ring is a boom that switches on, and all of it higher up."""
     cutoffs = SWEEP_CUTOFFS_HZ if kind == "high" else SWEEP_CUTOFFS_HZ[::-1]
     steps = len(cutoffs)
     place = np.clip(position, 0, 1) * steps
@@ -214,9 +218,10 @@ def sweep(x: np.ndarray, sr: int, position: np.ndarray, kind: str, resonance: fl
         if weight.any():
             sos = signal.butter(2, hz, kind, fs=sr, output="sos")
             filtered = signal.sosfiltfilt(sos, x, axis=0)
-            if resonance:
+            ring = resonance * np.clip(np.log(hz / RING_FROM_HZ) / np.log(RING_FULL_HZ / RING_FROM_HZ), 0.0, 1.0)
+            if ring:
                 peak = signal.iirpeak(hz, 3.0, fs=sr)
-                filtered += resonance * signal.lfilter(*peak, x, axis=0)
+                filtered += ring * signal.lfilter(*peak, x, axis=0)
             out += filtered * weight[:, None]
     return out
 
@@ -261,7 +266,8 @@ def end_with_effect(a: np.ndarray, sr: int, effect: dict, start_sec: float, stop
 
     if kind == "filter":
         n = cut - start
-        out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** 0.8, "high", FILTER_RESONANCE)
+        out[start:cut] = sweep(a[start:cut], sr, np.linspace(0, 1, n) ** SWEEP_EASE, "high",
+                               effect.get("ring", FILTER_RESONANCE))
         out[start:cut] = widen(out[start:cut], sr, np.linspace(0, effect["width"], n))
         return out
 
