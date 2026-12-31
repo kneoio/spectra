@@ -57,13 +57,13 @@ import numpy as np
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from starlette.concurrency import run_in_threadpool
 
 import security
 from dj import (C_LOUDNESS_SEC, MAX_BLEND_SEC, MUSIC_UNDER_DB, VOICE_MODES, dj_clip, intro_clip, live_bridge,
                 loudness_db, music_bridge, plan_stretch, voice_clip, voice_over_end)
 from mixer import DJ_OVER_MUSIC, NoFit, allows, mix_list
 from render import FFMPEG_PATH, RENDER_SR, limit_peaks, load_audio
+from worker import run_in_threadpool
 
 SR = RENDER_SR
 CHUNK_SEC = 2

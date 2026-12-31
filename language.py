@@ -6,11 +6,13 @@ otherwise the song is "unknown". Whisper names languages, not their variants
 Needs the stems extra (torch, demucs, faster-whisper); without it there is no
 language."""
 
-import ctypes
-import gc
 import importlib.util
+import io
+import json
 import logging
 import os
+import subprocess
+import sys
 
 import numpy as np
 from scipy import signal
@@ -33,33 +35,25 @@ VOCALS_BELOW_DB = 20.0
 # or leakage, from which Whisper would invent words, mostly English ones.
 MIN_SPEECH_SEC = 5.0
 
-_model = None
+# Seconds Whisper may take over a song, its loading included.
+TIMEOUT_SEC = 600.0
 
 
 def available() -> bool:
     return stems.available() and importlib.util.find_spec("faster_whisper") is not None
 
 
-def _get_model():
-    global _model
-    if _model is None:
-        from faster_whisper import WhisperModel
-        _model = WhisperModel(MODEL, device="cpu", compute_type="int8", cpu_threads=stems.THREADS)
-    return _model
-
-
-def _unload_model() -> None:
-    """Give Whisper's memory (~1.7 GB) back between songs; it loads again from
-    disk in seconds."""
-    global _model
-    if _model is None:
-        return
-    _model = None
-    gc.collect()
-    try:
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except (OSError, AttributeError):
-        pass  # not glibc: the allocator keeps what it freed
+def _hear(windows: list[np.ndarray]) -> list[dict[str, float]]:
+    """Each window's language probabilities, from Whisper in a process of its own
+    (see hear_language.py)."""
+    data = io.BytesIO()
+    np.savez(data, *windows)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hear_language.py")
+    done = subprocess.run([sys.executable, script, MODEL, str(stems.THREADS)], input=data.getvalue(),
+                          capture_output=True, timeout=TIMEOUT_SEC)
+    if done.returncode:
+        raise RuntimeError(f"Whisper ended with {done.returncode}: {done.stderr.decode(errors='replace')[-300:]}")
+    return json.loads(done.stdout)
 
 
 def _sung_windows(path: str) -> list[float]:
@@ -119,16 +113,12 @@ def detect(path: str) -> dict | None:
         return None
     try:
         starts = _sung_windows(path)
-        heard = []
+        sung = []
         if starts:
             audio = load_audio(path)
-            for start in starts:
-                vocals = _vocals_16k(audio, start)
-                if vocals is not None:
-                    heard.append(dict(_get_model().detect_language(vocals)[2]))
-        return _verdict(heard)
+            sung = [vocals for start in starts if (vocals := _vocals_16k(audio, start)) is not None]
+            del audio
+        return _verdict(_hear(sung) if sung else [])
     except Exception as e:
         logger.warning("Language of %s not detected: %s", path, e)
         return None
-    finally:
-        _unload_model()

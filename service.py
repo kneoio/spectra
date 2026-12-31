@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -19,11 +20,10 @@ import stems as stem_store
 from strategies import may_stem_blend, plan_transition
 import swap
 from taste import Taste
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
-from starlette.concurrency import run_in_threadpool
 
 import language
 import mixlog
@@ -35,6 +35,7 @@ from models_setup import ensure_models
 from storage import download_to_temp
 import live
 import security
+from worker import run_in_threadpool
 
 DEFAULT_MIX_SECONDS = 30.0
 # New songs get their stems (stems.py) when analyzed, where torch and demucs are installed.
@@ -131,6 +132,7 @@ async def lifespan(app: FastAPI):
     if RESUME_ANALYSES:
         threading.Thread(target=_resume_analyses, name="resume-analyses", daemon=True).start()
     yield
+    _analyses.shutdown(wait=False, cancel_futures=True)  # those not done are run again at the next start
     reaper.cancel()
     await live.stop()
 
@@ -962,12 +964,17 @@ def _resume_analyses() -> None:
         try:
             if claim_pending(sound_fragment_id, token, MAX_RESUMES):
                 logger.info("Resuming analysis of SF=%s", sound_fragment_id)
-                _analyze_and_store(sound_fragment_id, None, token)
+                _analyses.submit(_analyze_and_store, sound_fragment_id, None, token).result()
             else:
                 clear_pending(sound_fragment_id, token)
                 logger.warning("Analysis of SF=%s given up", sound_fragment_id)
         except Exception:
             logger.exception("Analysis of SF=%s not resumed", sound_fragment_id)
+
+
+# One analysis at a time: each may take gigabytes (Demucs, Whisper), and a batch of
+# uploads asks for all of them at once.
+_analyses = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis")
 
 
 def _analyze_and_store(sound_fragment_id: str, path: str | None, token: str | None = None) -> None:
@@ -1000,9 +1007,9 @@ def _analyze_and_store(sound_fragment_id: str, path: str | None, token: str | No
 
 
 @app.post("/analyze", status_code=202)
-def analyze_track(request: AnalyzeRequest, background_tasks: BackgroundTasks) -> dict:
+def analyze_track(request: AnalyzeRequest) -> dict:
     """Accept a file reference over REST, acknowledge immediately (202), and run
-    analysis in the background. On success the result is written to the
+    analysis in the background, after those asked for before it. On success the result is written to the
     SoundFragment's `add_info` column — it does NOT come back in the HTTP
     response."""
     try:
@@ -1010,7 +1017,7 @@ def analyze_track(request: AnalyzeRequest, background_tasks: BackgroundTasks) ->
     except Exception as e:
         token = None
         logger.warning("Analysis of SF=%s not marked pending: %s", request.soundFragmentId, e)
-    background_tasks.add_task(_analyze_and_store, request.soundFragmentId, request.path, token)
+    _analyses.submit(_analyze_and_store, request.soundFragmentId, request.path, token)
     return {"status": "accepted", "soundFragmentId": request.soundFragmentId}
 
 

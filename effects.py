@@ -97,10 +97,10 @@ def reverb_send(a: np.ndarray, sr: int, start: int, cut: int, effect: dict, leng
     out[:len(wet)] = wet
     at = cut - start
     out *= effect["level"] * rms(a[cut - int(2 * sr):cut]) / rms(out[at:at + int(0.4 * sr)])
-    return _fade_end(auto_pan(out, sr, effect["pan_path"], at), sr)
+    return _fade_end(pan_along(out, sr, effect["pan_path"], at), sr)
 
 
-def auto_pan(x: np.ndarray, sr: int, path: list[list[float]], at: int) -> np.ndarray:
+def pan_along(x: np.ndarray, sr: int, path: list[list[float]], at: int) -> np.ndarray:
     """Move x along `path`, [seconds from `at`, side] points with side from -1
     (left) to 1 (right), smoothly. Centered before `at`; power changes by 2-3 dB
     at most."""
