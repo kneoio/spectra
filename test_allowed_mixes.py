@@ -34,7 +34,7 @@ class ListTest(unittest.TestCase):
 
     def test_session_refuses_a_bad_list(self):
         with self.assertRaises(HTTPException) as raised:
-            asyncio.run(live.create_session("list-tests", live.SessionRequest(allowed_mixes=["scratch"]), None))
+            asyncio.run(live.create_session("list-tests", live.SessionRequest(scene_mixes={"one": LIST, "two": ["scratch"]}), None))
         self.assertEqual(raised.exception.status_code, 400)
 
     @patch.object(strategies, "_groove_plan", lambda *_: None)
@@ -115,11 +115,11 @@ class LiveListTest(unittest.IsolatedAsyncioTestCase):
         self.folder = folder.name
         self.voice = str(Path(folder.name) / "voice.wav")
         sf.write(self.voice, probe(6, 700), SR)
-        self.session = live.Session("list-tests", folder.name, allowed=mixer.mix_list(LIST))
+        self.session = live.Session("list-tests", folder.name)
         self.song = live.Item("A", "a", None, None, False, 0, audio=live._int16(probe(90, 300)))
 
     async def test_unlisted_plan_becomes_a_plain_crossfade(self):
-        c = live.Item("C", "c", None, None, True, 0, path="c", audio=self.song.audio)
+        c = live.Item("C", "c", None, None, True, 0, path="c", audio=self.song.audio, allowed=mixer.mix_list(LIST))
         self.session.produced = 40 * SR
         self.song.path = "a"
         with patch.object(live._hooks, "plan", return_value=({"strategy": "echo_out"}, None)):
@@ -129,7 +129,7 @@ class LiveListTest(unittest.IsolatedAsyncioTestCase):
     async def test_goodbye_goes_over_the_last_song(self):
         s = self.session
         s._make_current(self.song)
-        bye = live.Item("B", None, self.voice, None, False, 0)
+        bye = live.Item("B", None, self.voice, None, False, 0, allowed=mixer.mix_list(LIST))
         s.pending.append(bye)
         s._advance()
         await asyncio.gather(*s.renders)
@@ -138,13 +138,24 @@ class LiveListTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(s.limit, bye.a_start)
         self.assertEqual(bye.a_start + len(bye.clip), len(self.song.audio))
 
+    async def test_each_item_takes_the_list_of_its_scene(self):
+        slug = "scene-list-tests"
+        with patch.object(live, "LIVE_DIR", self.folder), patch.object(live.Session, "run", lambda self: asyncio.sleep(0)), \
+                patch.object(live._hooks, "fragment_exists", return_value=True), \
+                patch.object(live._hooks, "song_tags", return_value={}), patch.dict(live._sessions):
+            await live.create_session(slug, live.SessionRequest(scene_mixes={"listed": LIST, "open": []}), None)
+            for item_id, scene in (("1", "listed"), ("2", "open"), ("3", "listed")):
+                await live.append_item(slug, live.ItemRequest(item_id=item_id, fragment_id="f", scene_id=scene), None)
+            self.assertEqual([i.allowed for i in live._sessions[slug].items],
+                             [mixer.mix_list(LIST), None, mixer.mix_list(LIST)])
+
     async def test_late_render_lets_the_song_go_on(self):
         for allowed, goes_on in ((None, False), (mixer.mix_list(LIST), True)):
-            s = live.Session("list-tests", self.folder, allowed=allowed)
+            s = live.Session("list-tests", self.folder)
             song = live.Item("A", "a", None, None, False, 0, audio=self.song.audio)
             s._make_current(song)
             s.pos = s.limit
-            s.pending.append(live.Item("C", "c", None, None, True, 0, state="rendering", from_item="A"))
+            s.pending.append(live.Item("C", "c", None, None, True, 0, state="rendering", from_item="A", allowed=allowed))
             s.produced, s.clock, s.fetched_end = 50 * SR, 47, 50
             self.assertEqual(s._take(SR) is not None, goes_on)
 
@@ -152,10 +163,10 @@ class LiveListTest(unittest.IsolatedAsyncioTestCase):
         path = str(Path(self.folder) / "song.wav")
         sf.write(path, probe(90, 300), SR)
         for voice in (None, self.voice):
-            s = live.Session("list-tests", self.folder, allowed=mixer.mix_list(LIST))
+            s = live.Session("list-tests", self.folder)
             song = live.Item("A", "a", None, None, False, 0, path=path, audio=self.song.audio)
             s._make_current(song)
-            c = live.Item("C", "c", voice, "over" if voice else None, True, 0)
+            c = live.Item("C", "c", voice, "over" if voice else None, True, 0, allowed=mixer.mix_list(LIST))
             s.pending.append(c)
             release = threading.Event()
 

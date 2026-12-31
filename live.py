@@ -33,9 +33,10 @@ The stream:
 - Rendering is lazy: only the transition into the next item is rendered, and
   only songs that are current or next are decoded.
 
-A session may be given a list of allowed mix types (mixer.MIX_TYPES) when it is
-created; its transitions are then made of those only, and while a late mix
-renders, the current song goes on into its held tail instead of stalling.
+A session may be given lists of allowed mix types (mixer.MIX_TYPES) per scene
+when it is created. An item names its scene; the transition into it, and the
+speech with it, are then made of that scene's types only, and while such a late
+mix renders, the current song goes on into its held tail instead of stalling.
 
 Only jesoos calls the control endpoints (there is no authentication in spectra:
 the proxy must expose only the GETs of the playlist and its chunks)."""
@@ -156,6 +157,7 @@ class Item:
     info: dict | None = None
     start_sec: float | None = None  # stream time where its audio starts
     error: str | None = None
+    allowed: frozenset[str] | None = None  # the mix types into it, None: all, chosen as without a list
 
     def release(self) -> None:
         self.audio = None
@@ -169,7 +171,7 @@ class Item:
 class Session:
     slug: str
     dir: str
-    allowed: frozenset[str] | None = None  # the allowed mix types, None: all, chosen as without a list
+    scene_mixes: dict[str, frozenset[str]] = field(default_factory=dict)  # scene id -> its allowed mix types
     created: float = field(default_factory=time.monotonic)
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))  # stream sec 0, for the playlist's times
     state: str = "waiting"  # waiting, running, ended
@@ -258,7 +260,7 @@ class Session:
                         self._finish_current()
                         self._make_current(head)
                         continue
-                    if (self.allowed is not None and head.state != "ready" and self.fetched_end > 0
+                    if (head.allowed is not None and head.state != "ready" and self.fetched_end > 0
                             and self.produced / SR - self.clock < PLAN_LEAD_SEC):
                         # The player is running short: go on with the song; the render is redone if it
                         # comes too late for the part already sent.
@@ -317,7 +319,7 @@ class Session:
         if head.fragment_id is None and cur is not None:
             # A voice alone follows the song's end, which then plays out whole, at the song's loudness.
             # As dj_over_music it goes over the end not yet played.
-            if self.allowed is not None and DJ_OVER_MUSIC in self.allowed and self.limit < len(cur.audio):
+            if head.allowed is not None and DJ_OVER_MUSIC in head.allowed and self.limit < len(cur.audio):
                 a_item = cur
             else:
                 self.limit = len(cur.audio)
@@ -390,7 +392,7 @@ class Session:
                 raise ValueError("invalid DJ recording")
         item.audio = _int16(audio)
         if a_item is None:
-            clip, info = intro_clip(audio, voice, item.voice_mode, self.allowed)
+            clip, info = intro_clip(audio, voice, item.voice_mode, item.allowed)
         else:
             del audio  # do not hold a full floating-point copy through the render
             clip, info = self._transition(a_item, item, earliest_sec, voice)
@@ -406,8 +408,8 @@ class Session:
         tail = previous.audio
         earliest = round(earliest_sec * SR)
         seconds = len(voice) / SR if voice is not None else None
-        over_music = voice is not None and self.allowed is not None and DJ_OVER_MUSIC in self.allowed
-        planned = voice is None or over_music or allows(self.allowed, "dj_blend")
+        over_music = voice is not None and item.allowed is not None and DJ_OVER_MUSIC in item.allowed
+        planned = voice is None or over_music or allows(item.allowed, "dj_blend")
         budget = (self.produced + self.limit - self.pos) / SR - self.clock
 
         def log(msg: str) -> None:
@@ -422,7 +424,7 @@ class Session:
                         clip[1]["strategy"] = DJ_OVER_MUSIC
                     return clip
             except NoFit as e:
-                if self.allowed is None:
+                if item.allowed is None:
                     raise
                 log(f"{e}; using {DJ_OVER_MUSIC if over_music else 'the plain ' + ('crossfade' if voice is None else 'bridge')}")
         if over_music:
@@ -443,8 +445,8 @@ class Session:
         dj_seconds = len(voice) / SR if voice is not None and item.voice_mode == "over" else None
         deadline = time.monotonic() + budget
         plan, stems = _hooks.plan(previous.path, item.path, advanced, previous.fragment_id,
-                                  item.fragment_id, log, dj_seconds, deadline, self.allowed)
-        if voice is None and not allows(self.allowed, plan["strategy"]):
+                                  item.fragment_id, log, dj_seconds, deadline, item.allowed)
+        if voice is None and not allows(item.allowed, plan["strategy"]):
             raise NoFit(f"{plan['strategy']} is not in the list")
         if deadline - time.monotonic() < CHUNK_SEC:
             return None
@@ -856,7 +858,7 @@ def _quoted(value: str) -> str:
 
 
 class SessionRequest(BaseModel):
-    allowed_mixes: list[str] | None = None
+    scene_mixes: dict[str, list[str]] = {}
 
 
 class ItemRequest(BaseModel):
@@ -869,6 +871,7 @@ class ItemRequest(BaseModel):
     artist: str | None = None
     slug_name: str | None = None
     remaining_sec: int | None = None
+    scene_id: str | None = None
 
 
 def _slug(slug: str) -> str:
@@ -891,11 +894,17 @@ def _ref(value: str | None) -> str:
 @router.post("/live/{slug}", status_code=201)
 async def create_session(slug: str, request: SessionRequest | None = None,
                          x_request_id: str | None = Header(None)) -> dict:
-    """Create the session of one player show. 409 if it exists. allowed_mixes
-    (mixer.MIX_TYPES) limits its transitions; empty or absent, all are allowed."""
+    """Create the session of one player show. 409 if it exists. scene_mixes
+    (scene id -> mixer.MIX_TYPES names) limits the transitions into the items of
+    those scenes; a scene not in it, or with an empty list, allows all."""
     _slug(slug)
     try:
-        allowed = mix_list(request.allowed_mixes if request else None)
+        lists = {}
+        for scene, names in (request.scene_mixes if request else {}).items():
+            try:
+                lists[scene] = mix_list(names)
+            except ValueError as e:
+                raise ValueError(f"scene {_ref(scene)}: {e}") from e
     except ValueError as e:
         logger.warning("Live [%s] create refused [%s]: %s", slug, _ref(x_request_id), e)
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -905,11 +914,11 @@ async def create_session(slug: str, request: SessionRequest | None = None,
     path = os.path.join(LIVE_DIR, slug)
     shutil.rmtree(path, ignore_errors=True)
     os.makedirs(path)
-    s = Session(slug=slug, dir=path, allowed=allowed)
+    s = Session(slug=slug, dir=path, scene_mixes={scene: allowed for scene, allowed in lists.items() if allowed})
     _sessions[slug] = s
     s.task = asyncio.create_task(s.run())
-    logger.info("Live [%s] created [%s], allowed mixes: %s", slug, _ref(x_request_id),
-                ", ".join(sorted(allowed)) if allowed else "all")
+    logger.info("Live [%s] created [%s], allowed mixes by scene: %s", slug, _ref(x_request_id),
+                "; ".join(f"{_ref(scene)}: {', '.join(sorted(a))}" for scene, a in s.scene_mixes.items()) or "all")
     return {"slug": slug, "playlist": f"/live/{slug}/{PLAYLIST}", "chunk_sec": CHUNK_SEC}
 
 
@@ -958,6 +967,7 @@ async def append_item(slug: str, request: ItemRequest, x_request_id: str | None 
         tags = {}
     item = Item(item_id=request.item_id, fragment_id=request.fragment_id, tts_path=tts,
                 voice_mode=request.voice_mode, strategies=request.strategies, generation=s.generation,
+                allowed=s.scene_mixes.get(request.scene_id),
                 title=request.title, artist=request.artist, slug_name=request.slug_name,
                 tags=tags, remaining_sec=request.remaining_sec)
     s.items.append(item)
